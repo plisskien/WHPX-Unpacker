@@ -1,0 +1,23 @@
+[package]
+name = "whpx-unpacker"
+version = "0.1.0"
+edition = "2021"
+description = "Malware analysis tool that unpacks VMProtect and Themida files in a small WHPX virtual machine"
+license = "MIT"
+readme = "README.md"
+keywords = ["malware-analysis", "unpacker", "vmprotect", "themida", "hypervisor"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Hypervisor",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_System_JobObjects"
+] }
+clap = { version = "4.5", features = ["derive"] }
+goblin = "0.9"
