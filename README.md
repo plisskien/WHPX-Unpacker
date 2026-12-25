@@ -1,6 +1,14 @@
-# WHPX Unpacker
+<p align="center">
+  <img src="assets/logo.png" width="420" alt="WHPX Unpacker logo: dump.exe in a police mugshot, crime: escaped at OEP">
+</p>
 
-**A malware analysis tool. It unpacks VMProtect and Themida files so you, or an AI, can read the real code.**
+<h1 align="center">WHPX Unpacker</h1>
+
+<p align="center">
+  <b>A malware analysis tool. It unpacks VMProtect and Themida files so you, or an AI, can read the real code.</b>
+</p>
+
+---
 
 **For support, questions, discussion and sharing samples, visit the forum thread on
 [hackvshack.net](https://hackvshack.net/threads/whpx-unpacker.15990/).**
