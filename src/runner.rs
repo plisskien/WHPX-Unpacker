@@ -25,11 +25,17 @@ pub struct Outcome {
     pub trace: Vec<String>,
 }
 
+/// The options of this run on one line, so that a later run can be compared with it. Words with spaces are quoted.
+fn command() -> String {
+    std::env::args().skip(1).map(|a| if a.is_empty() || a.contains([' ', '\t']) { format!("\"{}\"", a.replace('"', "\\\"")) } else { a })
+        .collect::<Vec<_>>().join(" ").replace(['\r', '\n'], " ")
+}
+
 /// Written by the run of one template next to its dump, read back by `run_all`.
 pub fn write_result(out: &Path, stem: &str, profile: &str, o: &Outcome) {
-    let s = format!("profile={}\noep={}\ntext_filled={}\nreason={}\ntrace={}\n", profile,
+    let s = format!("profile={}\noep={}\ntext_filled={}\nreason={}\ntrace={}\ncommand={}\n", profile,
         o.oep.map(|x| format!("{:#x}", x)).unwrap_or_default(), o.text_filled,
-        o.reason.replace(['\r', '\n'], " "), o.trace.join("|"));
+        o.reason.replace(['\r', '\n'], " "), o.trace.join("|"), command());
     let _ = fs::write(out.join(format!("{}_result.txt", stem)), s);
 }
 

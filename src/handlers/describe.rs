@@ -80,6 +80,23 @@ pub fn describe_arg(guest_mem: &GuestMemoryManager, val: u64) -> Option<String> 
     None
 }
 
+/// The texts that the arguments of a call lead to: directly, or through a LARGE_STRING { Length, MaximumLength, Buffer }, as
+/// the calls for windows use it. `window`: only then a LARGE_STRING is looked for.
+pub fn texts_of(guest_mem: &GuestMemoryManager, args: &[u64], wide: bool, window: bool) -> Vec<String> {
+    args.iter().filter_map(|a| {
+        if let Some(t) = describe_arg(guest_mem, *a) {
+            return Some(t);
+        }
+        let mut b = [0u8; 16];
+        if !window || *a < 0x10000 || !guest_mem.read_gva(*a, &mut b) {
+            return None;
+        }
+        let n = u32::from_le_bytes(b[..4].try_into().unwrap());
+        let at = if wide { u64::from_le_bytes(b[8..].try_into().unwrap()) } else { u32::from_le_bytes(b[8..12].try_into().unwrap()) as u64 };
+        if (2..0x800).contains(&n) { describe_arg(guest_mem, at) } else { None }
+    }).collect()
+}
+
 /// Reads a UNICODE_STRING at `gva` if it is structurally valid and its buffer is mostly printable.
 fn read_unicode_struct_text(guest_mem: &GuestMemoryManager, gva: u64) -> Option<String> {
     let mut hdr = [0u8; 16];

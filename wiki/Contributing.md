@@ -1,5 +1,7 @@
 # Contributing
 
+[Home](README.md) · [Usage](Usage.md) · [How it works](How-it-works.md) · [After the dump](After-the-dump.md) · [Tested protectors](Tested-protectors.md) · [Tests and limits](Tests-and-limits.md) · [Write a template](Write-a-template-with-AI.md) · **Contributing**
+
 Everybody is welcome. You can send test files, a template, or both.
 
 **Every commercial packer and virtualizer is welcome.** VMProtect and Themida already have templates. Enigma and all
@@ -7,8 +9,8 @@ others do not have one yet.
 
 What helps most:
 
-* Any version that is not in the [test table](Tests-and-limits.md).
-* A second file for a version that is already listed. Today there is only one per version.
+* Any version that is not in the list of [tested protectors](Tested-protectors.md).
+* A second file for a version that is already listed. Most versions have only one.
 * Files with virtualized functions.
 * Any protector that has no template yet, for example Enigma.
 
@@ -63,7 +65,7 @@ you do not know the version, open an issue first and do not guess.
 * **Never send malware.** Send only harmless programs.
 * Send only programs that you wrote or that you are allowed to share. No games, cheats or commercial software.
 * Use a licensed copy of the protector or its official demo. A pirated copy can infect every file it packs.
-* Build 64-bit EXE files. Other types are not supported yet.
+* Build EXE files, 64-bit or 32-bit. **32-bit files are needed most**: only VMProtect 3.12.0 and Themida 3.2.4 were tested with them.
 * Check the files for personal data first. Compilers can store the full path of your project, which can include your
   Windows user name. A protected file can also contain data about your license.
 

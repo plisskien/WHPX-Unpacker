@@ -1,3 +1,5 @@
+//! The guest machine on top of the Windows Hypervisor Platform: the partition, its one CPU, page tables, GDT and IDT.
+
 pub mod partition;
 pub mod vcpu;
 pub mod paging;

@@ -1,3 +1,7 @@
+//! Protector detection (`check`), the guest loader (`loader`) and the templates, one folder per protector.
+//!
+//! How to add a template: `wiki/Write-a-template-with-AI.md`.
+
 pub mod check;
 pub mod loader;
 pub mod vmprotect;

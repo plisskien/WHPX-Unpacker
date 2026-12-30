@@ -1,9 +1,7 @@
 use windows_sys::Win32::System::Hypervisor::*;
 
 pub const GDT_ENTRY_USER_CODE: u16 = 0x30 | 3; // 0x33: 64-bit User Code (Heaven's Gate compatibility)
-pub const GDT_ENTRY_USER_CODE_32: u16 = 0x38 | 3; // 0x3B: 32-bit User Code
-pub const GDT_ENTRY_USER_DATA_32: u16 = 0x40 | 3; // 0x43: 32-bit User Data
-pub const GDT_ENTRY_TSS: u16 = 0x48; // TSS (16 bytes at 0x48 & 0x50)
+pub const GDT_ENTRY_TSS: u16 = 0x40; // TSS (16 bytes at 0x40 & 0x48), the selector Windows uses
 
 pub struct GdtBuilder {
     pub memory: Vec<u8>,
@@ -30,10 +28,9 @@ impl GdtBuilder {
         gdt[4] = 0x00CFFB000000FFFF; // 0x20: User code 32 (Selector 0x23)
         gdt[5] = 0x00CFF3000000FFFF; // 0x28: User data 32/64 (Selector 0x2B)
         gdt[6] = 0x0020FB0000000000; // 0x30: User code 64 (Selector 0x33 - Heaven's Gate!)
-        gdt[7] = 0x00CFFB000000FFFF; // 0x38: User code 32 (Selector 0x3B)
-        gdt[8] = 0x00CFF3000000FFFF; // 0x40: User data 32 (Selector 0x43)
+        gdt[10] = Self::user_data32(0); // 0x50: 32-bit TEB (Selector 0x53), the base is set for a 32-bit program
 
-        // TSS at 0x48 (Descriptors 9 & 10)
+        // TSS at 0x40 (Descriptors 8 & 9)
         let tss_base = tss_gpa;
         let tss_limit = 103u64;
         let tss_low = (tss_limit & 0xFFFF)
@@ -44,8 +41,8 @@ impl GdtBuilder {
             | (((tss_base >> 24) & 0xFF) << 56);
         let tss_high = tss_base >> 32;
 
-        gdt[9] = tss_low;   // 0x48: TSS low
-        gdt[10] = tss_high; // 0x50: TSS high
+        gdt[8] = tss_low;  // 0x40: TSS low
+        gdt[9] = tss_high; // 0x48: TSS high
 
         let rsp0_gpa = 0x2F000u64;
         let tss_mem_offset = gdt_size;
@@ -56,6 +53,12 @@ impl GdtBuilder {
             gdt_gpa,
             tss_gpa,
         }
+    }
+
+    /// Descriptor of a 4 GB user data segment with a base address.
+    pub fn user_data32(base: u32) -> u64 {
+        let base = base as u64;
+        0x00CF_F300_0000_FFFF | (base & 0xFF_FFFF) << 16 | (base >> 24) << 56
     }
 
     pub fn make_segment(selector: u16, base: u64, limit: u32, attributes: u16) -> WHV_X64_SEGMENT_REGISTER {

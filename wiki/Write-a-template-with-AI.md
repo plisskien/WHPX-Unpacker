@@ -1,5 +1,7 @@
 # Write a template with AI
 
+[Home](README.md) · [Usage](Usage.md) · [How it works](How-it-works.md) · [After the dump](After-the-dump.md) · [Tested protectors](Tested-protectors.md) · [Tests and limits](Tests-and-limits.md) · **Write a template** · [Contributing](Contributing.md)
+
 A template tells the tool how to handle certain protector versions. You do not need to be an expert, but you have to test
 what the AI writes. The AI can guess wrong, and only the comparison with your reference shows it.
 
@@ -41,6 +43,8 @@ Open `packed_execution.log` in the output folder. These lines matter most:
 | `the protector ended the process` | It gave up without a message. Look at the last calls before it |
 | `[Call   12] NtQuery...` | A Windows system call that the protector made, with its first four values |
 | `[Exception] ...` | A CPU exception. Many are made on purpose, as a test |
+
+Breakpoints and traces help too: [Find out why a run fails](Usage.md#find-out-why-a-run-fails).
 
 Unknown system calls get the answer "success". If the protector asked for data and got none, that can be the reason.
 
@@ -150,6 +154,7 @@ python tools\compare_dump.py C:\test\reference.exe C:\test\out\packed_unpacked_0
 * **Run it 10 times.** A run can fail by chance.
 * **Test the second packed file**, if you made one.
 * **Test your check list.** With `--wrong` the tool gives a wrong answer on purpose. If the protector then stops, it really
-  makes that check. For example, `--wrong smbios-vm` shows it a virtual machine. All names are in `src/wrong.rs`.
+  makes that check. For example, `--wrong smbios-vm` shows it a virtual machine. All names are in
+  [Usage](Usage.md#checks-for---wrong).
 
 Then send it. [Contributing](Contributing.md) has the rules and the checklist.

@@ -6,7 +6,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     DEBUG_EVENT,
 };
 use windows_sys::Win32::System::Memory::{
-    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+    VirtualAllocEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE, MEM_MAPPED, MEM_RESERVE, PAGE_NOACCESS,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, TerminateProcess,
@@ -60,15 +60,34 @@ type NtQueryInformationProcessFn = unsafe extern "system" fn(
     return_length: *mut u32,
 ) -> i32;
 
+/// Reserves what is free between `from` and `to` in another process.
+fn reserve(process: HANDLE, from: u64, to: u64) {
+    let mut at = from;
+    while at < to {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQueryEx(process, at as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let end = m.BaseAddress as u64 + m.RegionSize as u64;
+        let start = (at + 0xFFFF) & !0xFFFF; // reservations start at a multiple of 64 KB
+        if m.State == MEM_FREE && start < end.min(to) {
+            unsafe { VirtualAllocEx(process, start as *const _, (end.min(to) - start) as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        }
+        at = end;
+    }
+}
+
 impl ShadowProcess {
-    /// Start notepad.exe without a window and let the Windows loader finish. It is never given the sample.
-    pub fn spawn_and_initialize_ldr(is_64: bool) -> Result<Self, u32> {
+    /// Start notepad.exe without a window and let the Windows loader finish. It is never given the sample. The address
+    /// ranges `keep_free` (start, end) are reserved before its loader runs, so that Windows puts its heaps, stacks and DLLs
+    /// somewhere else. Reserved memory is not copied. What is there already at the start can still be in the way.
+    pub fn spawn_and_initialize_ldr(is_64: bool, keep_free: &[(u64, u64)]) -> Result<Self, u32> {
         let dummy_path = if is_64 {
-            "C:\\Windows\\System32\\notepad.exe"
+            crate::system::system32("notepad.exe")
         } else {
-            "C:\\Windows\\SysWOW64\\notepad.exe"
+            crate::system::syswow64("notepad.exe")
         };
-        let mut wide_cmd: Vec<u16> = OsStr::new(dummy_path).encode_wide().chain(std::iter::once(0)).collect();
+        let mut wide_cmd: Vec<u16> = OsStr::new(&dummy_path).encode_wide().chain(std::iter::once(0)).collect();
 
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -94,6 +113,11 @@ impl ShadowProcess {
 
         if success == 0 {
             return Err(unsafe { windows_sys::Win32::Foundation::GetLastError() });
+        }
+
+        // the new process stands still until its first debug event is answered
+        for (from, to) in keep_free {
+            reserve(pi.hProcess, *from, *to);
         }
 
         unsafe {
@@ -227,6 +251,41 @@ impl ShadowProcess {
                 eprintln!("[-] The helper process could not be frozen ({:#x}): its memory is copied while it runs", status);
             }
         }
+    }
+
+    /// Starts 64-bit helpers until one uses none of the address ranges (start, end), and copies its memory.
+    pub fn spawn_outside(ranges: &[(u64, u64)]) -> Result<(Self, Vec<MemoryRegion>), String> {
+        const TRIES: usize = 12;
+        for turn in 1..=TRIES {
+            let shadow = Self::spawn_and_initialize_ldr(true, &[]).map_err(|e| format!("Failed to spawn shadow process: Windows Error {}", e))?;
+            // Freeze it before its memory is copied: a copy taken while it runs can hold a half-changed heap.
+            shadow.suspend();
+            let regions = shadow.read_committed_regions();
+            match regions.iter().find(|r| ranges.iter().any(|(from, to)| r.base_address < *to && *from < r.base_address + r.size as u64)) {
+                None => return Ok((shadow, regions)),
+                Some(r) => println!("[*] The helper process uses {:#x}, which the guest needs, starting another one ({}/{})", r.base_address, turn, TRIES),
+            }
+        }
+        Err("no helper process left the addresses free that the guest needs".into())
+    }
+
+    /// Address of a mapped (no image, no private) block of memory with this size below 4 GB, reserved parts included.
+    pub fn mapped_block(&self, size: u64) -> Option<u64> {
+        let (mut at, mut block, mut sum) = (0u64, 0u64, 0u64);
+        while at < 0x1_0000_0000 {
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQueryEx(self.process_handle, at as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                break;
+            }
+            let start = if m.State == MEM_FREE { 0 } else { m.AllocationBase as u64 };
+            if start != block {
+                if sum == size { return Some(block); }
+                (block, sum) = (start, 0);
+            }
+            if start != 0 && m.Type == MEM_MAPPED { sum += m.RegionSize as u64; }
+            at = m.BaseAddress as u64 + m.RegionSize as u64;
+        }
+        (sum == size).then_some(block)
     }
 
     pub fn read_committed_regions(&self) -> Vec<MemoryRegion> {

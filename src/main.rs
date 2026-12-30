@@ -1,3 +1,8 @@
+//! WHPX Unpacker: the options (`Args`), the guest set-up and the main loop for EXE and DLL files.
+//!
+//! Kernel drivers have their own loop in `x64/driver`. The options are explained in `wiki/Usage.md`, the steps and the
+//! source files in `wiki/How-it-works.md`.
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -66,10 +71,20 @@ mod shadow;
 mod handlers;
 mod dumper;
 mod runner;
+mod coverage;
+mod entry;
+mod protected;
+mod follow;
+mod interpret;
+mod watch;
+mod needs;
 mod trace_id;
+mod token;
 mod sealed;
-mod guest_exception;
-mod guest_modules;
+mod system;
+mod network;
+mod x86;
+mod x64;
 mod wrong;
 pub mod template;
 pub mod bypasses;
@@ -77,17 +92,17 @@ pub mod bypasses;
 pub use template::TargetType;
 
 pub const DLL_RETURN_TRAP: u64 = 0x0000_7FFF_FFFF_0000;
-pub const DLL_RETURN_TRAP_32: u64 = 0x7000_1000;
+pub const DLL_RETURN_TRAP_32: u64 = 0x2FF0_1000;
 
 #[derive(Parser, Debug)]
 #[command(name = "whpx-unpacker")]
-#[command(about = "Malware analysis tool: runs a VMProtect or Themida file in a small WHPX guest and dumps it at its original entry point")]
+#[command(about = "Malware analysis tool: unpacks VMProtect and Themida files in a small WHPX guest, then emulates their virtualized code and logs what it does (--run-original)")]
 pub struct Args {
-    /// Path to the target executable (.exe) or DLL (.dll)
+    /// Path to the target executable (.exe), DLL (.dll) or 64-bit kernel driver (.sys)
     #[arg(short, long)]
     pub target: PathBuf,
 
-    /// Target type override: "auto", "exe", "dll"
+    /// Target type override: "auto", "exe", "dll", "driver"
     #[arg(long, default_value = "auto")]
     pub target_type: String,
 
@@ -172,25 +187,305 @@ pub struct Args {
     #[arg(long, default_value_t = false)]
     pub force_emulation: bool,
 
-    /// After a DLL's entry point returns, run the threads it created (NtCreateThreadEx without CREATE_SUSPENDED),
+    /// 64-bit DLL with --run-original (the threads of an EXE always run): after its entry point returns, run the threads it created (NtCreateThreadEx without CREATE_SUSPENDED),
     /// one after another on their own stack, until each returns or --timeout. Threads created suspended are only
     /// logged and never run. Default off (deep-dive option, e.g. for loaders that map their payload in a thread).
     #[arg(long, default_value_t = false)]
     pub run_threads: bool,
+
+    /// 64-bit DLL with --run-original: after the entry point (DllMain) returns, call this export and log what it does
+    /// like any other --run-original call. SPEC is Name or Name:arg1,arg2,... with up to 4 integer arguments in hex
+    /// (default 0), for example Init:0x1,0x0. The export is resolved by name from the unpacked image. Repeat the option
+    /// to call several exports one after another. Needs a named template (--addon), and honours --answer, --coverage,
+    /// --fake-network and --load-dll like a normal --run-original run.
+    #[arg(long, value_name = "SPEC")]
+    pub call_export: Vec<String>,
 
     /// Also write every region the guest allocated (NtAllocateVirtualMemory) as <stem>_alloc_0x<base>.bin next to
     /// the image dump (payloads mapped outside the image). Default off.
     #[arg(long, default_value_t = false)]
     pub dump_allocations: bool,
 
-    /// Answer these checks wrongly on purpose (test which checks a protector makes; names in src/wrong.rs)
+    /// Do not stop at the entry point: write the dump, then let the original program run in the guest until it ends or
+    /// --timeout, and write a second dump (<stem>_ran_0x<base>.bin) with the data it has set up. Every call into a DLL
+    /// (32- and 64-bit files) or into the kernel (drivers) is logged to <stem>_calls.txt. Only when you name a template
+    /// with --addon (not needed for a driver).
+    #[arg(long, default_value_t = false)]
+    pub run_original: bool,
+
+    /// Answer these checks wrongly on purpose (to test which checks a protector makes). The names are in src/wrong.rs
     #[arg(long, value_delimiter = ',')]
     pub wrong: Vec<String>,
+
+    /// EXE and DLL files: let the program read the files of this folder (copies of the files it needs, for example its install folder).
+    /// A path the program opens is looked up by its longest ending that exists in the folder. Nothing is written there.
+    #[arg(long)]
+    pub files: Option<std::path::PathBuf>,
+
+    /// With --run-original (32- and 64-bit): answer these DLL functions with a fixed value instead of running them,
+    /// as dll!Function:arguments=value, for example advapi32.dll!OpenSCManagerW:3=0x5c0001. To try other paths.
+    /// The full form is in wiki/Usage.md.
+    #[arg(long, value_delimiter = ',')]
+    pub answer: Vec<String>,
+
+    /// Words to put after the program's path on its command line. Write --command-line="--word" if they start with a dash.
+    #[arg(long, allow_hyphen_values = true)]
+    pub command_line: Option<String>,
+
+    /// 64-bit with --run-original: StartServiceCtrlDispatcher runs the service's main function (argument count 1,
+    /// arguments: the service name) and returns TRUE when it ends. Its calls can be answered with --answer.
+    #[arg(long, default_value_t = false)]
+    pub service: bool,
+
+    /// System DLLs to add to the guest (as Windows would for an import), so that the program finds them when it loads
+    /// them itself, for example winhttp.dll. 64-bit: at the entry point, with --run-original. 32-bit: from the start.
+    /// Only DLLs of the fixed system list.
+    #[arg(long, value_delimiter = ',')]
+    pub load_dll: Vec<String>,
+
+    /// Driver with --run-original: after DriverEntry and its threads, call what the driver registered with made-up
+    /// events (a process starts, loads its image, a handle to it is opened, the driver's device is opened, sent the
+    /// --ioctl codes, a read and a write if it handles them, and closed, the process ends). The process is notepad.exe by default, or set by --events-image.
+    /// The events are invented. The driver's code that runs is real.
+    #[arg(long, default_value_t = false)]
+    pub events: bool,
+
+    /// With --events: DeviceIoControl codes to send to the driver's device, for example 0x222000,0x222004.
+    #[arg(long, value_delimiter = ',', value_parser = parse_code)]
+    pub ioctl: Vec<u32>,
+
+    /// With --events: the full NT image path of the invented process, so a driver can recognise it, for example
+    /// \Device\HarddiskVolume3\Program Files\MyApp\app.exe. The leaf name (after the last backslash) is the process name. A plain name with no backslash is placed under System32, like the default
+    /// notepad.exe. 64-bit drivers only.
+    #[arg(long)]
+    pub events_image: Option<String>,
+
+    /// With --events: which process the device requests (open, the --ioctl codes, read, write, close) come from. The driver's
+    /// handler may check the caller with IoGetCurrentProcess. "parent" (default) = the invented parent process,
+    /// "child" = the invented child process that --events-image names, "system" = the System context. 64-bit drivers
+    /// only.
+    #[arg(long, default_value = "parent", value_parser = parse_ioctl_caller)]
+    pub ioctl_caller: IoctlCaller,
+
+    /// With --events: sets the bytes at the start of the buffer of each DeviceIoControl, read and write request, so the
+    /// driver's handler reads them (for example a handle). Hex, optional 0x prefix, an even number of digits, for example
+    /// 0000000000000000ffffffffffffffff. Up to 0x100 bytes, the rest of the buffer stays zero. 64-bit drivers only.
+    #[arg(long = "ioctl-input")]
+    pub ioctl_input: Option<String>,
+
+    /// With --run-original: measure which code ran. "auto" finds the functions itself. Or a file with functions, one per
+    /// line as `<RVA in hex> [name]`. One-shot breakpoints. The result is <stem>_coverage.txt. EXE and DLL: also every
+    /// block of the readable code, and the branches that went only one way, with what lies behind the other side.
+    #[arg(long)]
+    pub coverage: Option<std::path::PathBuf>,
+
+    /// Write down who reads and writes a piece of memory (<stem>_watch.txt). "auto": from the entry point on, the constants
+    /// of the program and what it gets from outside. It shows what a virtualized function compares its input with. Or
+    /// data, input, peb, teb, shared (KUSER_SHARED_DATA), heap, <address>:<length>, +<RVA>:<length> (hex), comma separated.
+    /// "auto", data and input need --run-original and --coverage.
+    #[arg(long, value_delimiter = ',')]
+    pub watch: Vec<String>,
+
+    /// Follow one call of a function instruction by instruction and write down what it calculates from its arguments and from
+    /// what calls give back (<stem>_follow.txt), also if the function is bytecode. RVA in hex, "#2" behind it = its second
+    /// call. "@RegOpenKeyExA..GetTempPathA" behind it = only the part between these two DLL calls, with the numbers of
+    /// --command-line as input. Needs --run-original and --coverage. A 64-bit driver: only --run-original, and --events
+    /// with --ioctl to reach the device dispatch.
+    #[arg(long)]
+    pub follow: Option<String>,
+
+    /// 64-bit driver with --follow: also track what this kernel function returns, so the trace shows what the driver compares
+    /// it with. Give the bare function name, for example IoGetCurrentProcess. Repeatable.
+    #[arg(long = "follow-return")]
+    pub follow_return: Vec<String>,
+
+    /// With --run-original: write these bytes over the program at the entry point, before it runs on, as <RVA>=<bytes in hex>.
+    /// To go past code that crashes or to turn a jump around. The dump is not changed.
+    #[arg(long, value_delimiter = ',')]
+    pub patch: Vec<String>,
+
+    /// With --run-original (32- and 64-bit): answer the program's network calls (WinSock, WinHTTP, WinINet) inside the
+    /// tool. Nothing leaves this PC: every name resolves to a test address (198.18.x.x), every connection succeeds, and
+    /// everything the program sends is written to <stem>_network.txt, for WinHTTP and WinINet also what goes over HTTPS.
+    #[arg(long, default_value_t = false)]
+    pub fake_network: bool,
+
+    /// With --fake-network or --real-network: what the server at host:port answers, as host:port=file (port 0 = any).
+    /// host:port/path=file is for one path of WinHTTP and WinINet requests, whose file is a whole HTTP answer or just
+    /// the body. Without a reply, a TCP connection is closed by the other side and a UDP read times out.
+    #[arg(long, value_delimiter = ',')]
+    pub fake_reply: Vec<String>,
+
+    /// Like --fake-network, but name lookups and connections for the hosts of --allow-host really go out from this PC,
+    /// with its address. All other hosts stay fake, and the program and what it downloads run only in the guest. Needs
+    /// --i-accept-real-network-risk. On a terminal you also type a confirmation.
+    #[arg(long, default_value_t = false)]
+    pub real_network: bool,
+
+    /// With --real-network: hosts (names or IPv4 addresses) that may be reached, comma separated.
+    #[arg(long, value_delimiter = ',')]
+    pub allow_host: Vec<String>,
+
+    /// With --real-network: you accept that the program can talk to the allowed hosts from this PC.
+    #[arg(long, default_value_t = false)]
+    pub i_accept_real_network_risk: bool,
+}
+
+/// --fake-network / --real-network: checks the consent for the real network and turns the handling on.
+fn configure_network(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, IsTerminal};
+    if !args.fake_network && !args.real_network {
+        if !args.fake_reply.is_empty() || !args.allow_host.is_empty() {
+            return Err("--fake-reply and --allow-host need --fake-network or --real-network".into());
+        }
+        return Ok(());
+    }
+    let mode = if args.real_network {
+        if !args.i_accept_real_network_risk {
+            return Err("--real-network lets the program in the guest talk to real hosts from this PC. Add --i-accept-real-network-risk \
+                        to confirm. --fake-network answers the calls inside the tool, without real traffic.".into());
+        }
+        if args.allow_host.is_empty() {
+            return Err("--real-network needs --allow-host with the hosts that may be reached. Everything else stays fake".into());
+        }
+        eprintln!("=======================================================");
+        eprintln!("[!] REAL NETWORK: the program in the guest can reach these hosts from this PC: {}", args.allow_host.join(", "));
+        eprintln!("[!] Its traffic leaves this machine with this machine's address. All other hosts stay fake.");
+        eprintln!("=======================================================");
+        // Windows does not answer this question for a pipe that another process is reading (a PowerShell job), so do not
+        // wait for ever. A console answers at once.
+        let (answer, terminal) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(std::io::stdin().is_terminal()));
+        if terminal.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or(false) {
+            eprint!("Type I ACCEPT to go on: ");
+            let mut line = String::new();
+            std::io::stdin().lock().read_line(&mut line)?;
+            if line.trim() != "I ACCEPT" {
+                return Err("real network not confirmed, stopped".into());
+            }
+        }
+        network::Mode::Real
+    } else {
+        network::Mode::Fake
+    };
+    let replies = args.fake_reply.iter().map(|r| network::parse_reply(r)).collect::<Result<Vec<_>, _>>()?;
+    if !args.run_original {
+        eprintln!("[!] --fake-network / --real-network only act on the program behind its entry point: add --run-original");
+    }
+    network::configure(network::Config { mode, allow: args.allow_host.clone(), replies });
+    Ok(())
+}
+
+/// If `code` is a return: where it goes, and the stack pointer afterwards.
+fn borrowed_return(mem: &hypervisor::GuestMemoryManager, code: &[u8; 16], rsp: u64, wide: bool) -> Option<(u64, u64)> {
+    let more = match code[0] {
+        0xC3 => 0,
+        0xC2 => u16::from_le_bytes([code[1], code[2]]) as u64,
+        _ => return None,
+    };
+    let mut b = [0u8; 8];
+    let n = if wide { 8 } else { 4 };
+    mem.read_gva(rsp, &mut b[..n]).then(|| (u64::from_le_bytes(b), rsp + n as u64 + more))
+}
+
+/// The functions of --coverage: None = option not given, empty = "auto".
+fn coverage_list(args: &Args) -> Result<Option<Vec<(u64, String)>>, String> {
+    match &args.coverage {
+        None => Ok(None),
+        Some(p) if p.as_os_str() == "auto" => Ok(Some(Vec::new())),
+        Some(p) => x64::driver::parse_coverage_list(&fs::read_to_string(p).map_err(|e| format!("--coverage {:?}: {}", p, e))?).map(Some),
+    }
+}
+
+/// `<RVA>=<bytes>` in hex, for `--patch`.
+fn parse_patch(s: &str) -> Result<(u64, Vec<u8>), String> {
+    let wrong = || format!("--patch {}: use <RVA>=<bytes>, both in hex, for example +0x1200=9090", s);
+    let (at, bytes) = s.split_once('=').ok_or_else(wrong)?;
+    let at = u64::from_str_radix(at.trim().trim_start_matches('+').trim_start_matches("0x"), 16).map_err(|_| wrong())?;
+    let digits: Vec<u8> = bytes.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>().ok_or_else(wrong)?;
+    if digits.is_empty() || digits.len() % 2 != 0 {
+        return Err(wrong());
+    }
+    Ok((at, digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect()))
+}
+
+/// A hex byte string, an optional `0x` prefix and an even number of hex digits, for `--ioctl-input`.
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
+    let wrong = || format!("--ioctl-input {}: use an even number of hex digits, for example 0000000000000000ffffffffffffffff", s);
+    let s = s.trim();
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let digits: Vec<u8> = s.chars().filter(|c| !c.is_whitespace()).map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>().ok_or_else(wrong)?;
+    if digits.is_empty() || digits.len() % 2 != 0 {
+        return Err(wrong());
+    }
+    Ok(digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
+}
+
+/// `Name` or `Name:arg1,arg2,...` (up to 4 hex arguments, default 0), for `--call-export`.
+fn parse_call_export(s: &str) -> Result<(String, [u64; 4]), String> {
+    let wrong = || format!("--call-export {}: use Name or Name:arg1,arg2,... with up to 4 hex arguments, for example Init:0x1,0x0", s);
+    let (name, rest) = match s.split_once(':') {
+        Some((n, r)) => (n.trim(), r.trim()),
+        None => (s.trim(), ""),
+    };
+    if name.is_empty() {
+        return Err(wrong());
+    }
+    let mut args = [0u64; 4];
+    if !rest.is_empty() {
+        let parts: Vec<&str> = rest.split(',').collect();
+        if parts.len() > 4 {
+            return Err(format!("--call-export {}: at most 4 arguments", s));
+        }
+        for (i, p) in parts.iter().enumerate() {
+            let p = p.trim().trim_start_matches("0x").trim_start_matches("0X");
+            args[i] = u64::from_str_radix(p, 16).map_err(|_| wrong())?;
+        }
+    }
+    Ok((name.to_string(), args))
+}
+
+fn parse_code(s: &str) -> Result<u32, String> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16),
+        None => s.parse::<u32>(),
+    }
+    .map_err(|_| format!("not a number: {}", s))
+}
+
+/// Which process the `--events` device requests (open, the `--ioctl` codes, read, write, close) come from. A driver's IOCTL handler
+/// can check the caller with IoGetCurrentProcess, so this decides whether the request is accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum IoctlCaller {
+    /// The invented parent process, a made-up explorer.exe. The default.
+    #[default]
+    Parent,
+    /// The invented child process, the one `--events-image` names.
+    Child,
+    /// The System context, no current process.
+    System,
+}
+
+fn parse_ioctl_caller(s: &str) -> Result<IoctlCaller, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "parent" => Ok(IoctlCaller::Parent),
+        "child" => Ok(IoctlCaller::Child),
+        "system" => Ok(IoctlCaller::System),
+        other => Err(format!("unknown --ioctl-caller {:?}, use parent, child or system", other)),
+    }
 }
 
 /// Stack for threads run with --run-threads (below the main guest stack 0x7FED0000..0x7FFD0000).
 const THREAD_STACK_TOP: u64 = 0x0000_0000_7FE0_0000;
 const THREAD_STACK_SIZE: u64 = 0x10_0000;
+/// Stack of the 64-bit program's first thread.
+const GUEST_STACK_TOP: u64 = 0x7FFD_0000;
+
+/// A stop before the original entry point is a failure. With --run-original the program may also stop after it.
+fn stop_message(ran_on: bool) -> &'static str {
+    if ran_on { "[+] The original program stopped" } else { "[-] TEMPLATE FAILED" }
+}
 
 /// Shannon entropy (bits per byte) of a buffer.
 fn shannon_entropy(data: &[u8]) -> f64 {
@@ -342,7 +637,7 @@ fn original_code_bounds(pe: &goblin::pe::PE, image_base: u64, target_entry: u64)
 /// Describe the mapped target image for NtQueryVirtualMemory: MEM_IMAGE, AllocationBase = image base, headers
 /// read-only, each section with the protection of its characteristics.
 fn seed_image_vad(pe: &goblin::pe::PE, image_base: u64, img_size: u64) {
-    use handlers::syscall::{vad_seed, section_protect, MEM_COMMIT, MEM_IMAGE};
+    use x64::syscall::{vad_seed, section_protect, MEM_COMMIT, MEM_IMAGE};
     let hdr = pe.header.optional_header.map(|h| h.windows_fields.size_of_headers as u64).unwrap_or(0x1000);
     vad_seed(image_base, (hdr + 0xFFF) & !0xFFF, image_base, 0x80, 0x02, MEM_COMMIT, MEM_IMAGE);
     for s in &pe.sections {
@@ -422,6 +717,16 @@ fn restore_clean_dll_text(guest_mem: &mut hypervisor::GuestMemoryManager, file_p
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Args::parse();
     wrong::init(&args.wrong)?;
+    if let Some(d) = &args.files {
+        x86::syscall::set_input_dir(d.clone());
+    }
+    x86::api_trace::set_answers(&args.answer)?;
+    configure_network(&args)?;
+    x64::api_trace::RUN_SERVICE.store(args.service, std::sync::atomic::Ordering::Relaxed);
+    if let Some(c) = &args.command_line {
+        x86::loader::set_command_line(c);
+    }
+    x86::loader::set_extra_dlls(&args.load_dll);
     if args.trace_after > 0 && args.sample_ms == 0 {
         // The sampler thread is what interrupts the free-running guest to arm single-stepping
         args.sample_ms = 20;
@@ -439,13 +744,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("=======================================================");
     println!("  Fast Hardware Hypervisor Packer Emulator & Unpacker (WHPX)");
-    println!("  VMProtect and Themida, 64-bit EXE and DLL");
+    println!("  VMProtect and Themida, 32- and 64-bit EXE and DLL, 64-bit drivers");
     println!("=======================================================");
     println!("[*] Execution log file: {:?}", log_path);
 
     println!("[*] Parsing target binary: {:?}", args.target);
     let target_bytes = sealed::read(&args.target)?;
     let pe = goblin::pe::PE::parse(&target_bytes)?;
+
+    if TargetType::from_str_override(&args.target_type, TargetType::detect(&args.target, &pe)) == TargetType::Driver {
+        return x64::driver::run(&args, &pe, &target_bytes, &log_path);
+    }
 
     // 1. Initialize Addon Profile / Protector Template
     let selected_addon_name = args.profile.as_deref().unwrap_or(&args.addon);
@@ -467,23 +776,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[*] Protector Analysis: {}", detection_info.reason);
 
     if !detection_info.is_64bit {
-        println!("[*] Target is a 32-bit (x86) binary. Initializing IA-32e compatibility mode in WHPX long-mode hypervisor.");
+        println!("[*] Target is a 32-bit (x86) file: it runs in compatibility mode, as under WOW64.");
     }
 
     let target_type = TargetType::from_str_override(&args.target_type, TargetType::detect(&args.target, &pe));
-    if target_type == TargetType::Driver {
-        return Err("kernel drivers are not supported".into());
-    }
     let not_packed = matches!(detection_info.protector, bypasses::ProtectorType::NotPacked | bypasses::ProtectorType::Vmp3Min);
     let code_bounds = original_code_bounds(&pe, pe.image_base as u64, pe.image_base as u64 + pe.entry as u64);
-    let will_emulate = pe.is_64 && !args.force_emulation
+    let will_emulate = !args.force_emulation
         && (selected_addon_name != "auto" || !not_packed || plain_entry_check(&pe, &target_bytes).is_err());
     if will_emulate && (code_bounds.0..code_bounds.1).contains(&(pe.image_base as u64 + pe.entry as u64)) {
         // The trap on the original code would fire on the very first instruction and look like a success.
         return Err("the entry point already lies in the program's own code section, so there is no unpacking stage to catch: \
 the file is not packed, or an unsupported packer runs from that section".into());
     }
-    if selected_addon_name == "auto" && pe.is_64
+    if selected_addon_name == "auto"
         && !args.step && args.breakpoint.is_none() && args.trace_bp.is_empty() && !args.trace_from_start && args.trace_after == 0 && !args.run_threads {
         let detected = match detection_info.protector {
             bypasses::ProtectorType::VmpPacked | bypasses::ProtectorType::VmpPattern => Some("VMProtect"),
@@ -493,9 +799,6 @@ the file is not packed, or an unsupported packer runs from that section".into())
         if detected.is_some() || will_emulate {
             return runner::run_all(&args, detected, &pe, &target_bytes);
         }
-    }
-    if !pe.is_64 && !not_packed {
-        return Err("packed 32-bit files are not supported".into());
     }
     if selected_addon_name == "auto" && detection_info.protector == bypasses::ProtectorType::Unknown {
         return Err("the protector was not recognised: trace and breakpoint options then need a template, name one with --addon".into());
@@ -560,7 +863,7 @@ the file is not packed, or an unsupported packer runs from that section".into())
     println!("[*] Target Type: {:?} ({})", target_type, match target_type {
         TargetType::Exe => "Win32 Executable (.exe) - User Mode Ring 3",
         TargetType::Dll => "Dynamic Link Library (.dll) - DllMain Invocation (Ring 3)",
-        TargetType::Driver => unreachable!("refused above"),
+        TargetType::Driver => unreachable!("runs in src/x64/driver"),
     });
     println!("=======================================================\n");
 
@@ -600,320 +903,207 @@ the file is not packed, or an unsupported packer runs from that section".into())
         }
     }
 
+    // Set for a 32-bit file: its system calls and exceptions are handled in src/x86
+    let mut gate32: Option<x86::gate::Gate> = None;
     let (entry_rsp, _teb_address, _peb_address, cs_segment, ss_segment, ds_segment, fs_segment, gs_segment, initial_rcx, initial_rdx, initial_r8) = match target_type {
-        TargetType::Driver => unreachable!("refused above"),
+        TargetType::Driver => unreachable!("runs in src/x64/driver"),
+        TargetType::Exe | TargetType::Dll if !pe.is_64 => {
+            let target = x86::process::Target { pe: &pe, bytes: &target_bytes, path: &args.target, kind: target_type,
+                image_base, entry: target_entry, image_size: img_size };
+            let p = x86::process::prepare(&mut guest_mem, gdt_gpa, &target, &*addon)?;
+            let [cs, ds, fs] = x86::process::segments(p.teb);
+            gate32 = Some(p.gate);
+            (p.esp, p.teb, p.peb, cs, ds, ds, fs, ds, target_entry, target_entry, 0)
+        }
         TargetType::Exe | TargetType::Dll => {
             println!("[*] Spawning shadow host process (notepad.exe) and running to NTDLL loader breakpoint (is_64: {})...", pe.is_64);
-            let shadow = shadow::ShadowProcess::spawn_and_initialize_ldr(pe.is_64)
-                .map_err(|e| format!("Failed to spawn shadow process: Windows Error {}", e))?;
+            // Target binary is strictly mapped inside guest memory only (ZERO host execution).
+            // Free must be: page tables and exception code, the image, the stacks.
+            let (shadow, regions) = shadow::ShadowProcess::spawn_outside(&[(0, hypervisor::paging::SYSTEM_AREA_END),
+                (image_base, image_base + img_size as u64), (THREAD_STACK_TOP - THREAD_STACK_SIZE, GUEST_STACK_TOP)])?;
             println!("[+] Shadow process active with fully populated Ldr (PID: {})", shadow.pid);
 
-            // Target binary is strictly mapped inside guest memory only (ZERO host execution).
-            // Freeze the helper before its memory is copied: a copy taken while it runs can hold a half-changed heap.
-            shadow.suspend();
+            let teb_address = shadow.get_teb_address().unwrap_or(0x7354fc0000);
+            println!("[+] Host TEB base resolved: {:#x}", teb_address);
 
-            if pe.is_64 {
-                let teb_address = shadow.get_teb_address().unwrap_or(0x7354fc0000);
-                println!("[+] Host TEB base resolved: {:#x}", teb_address);
-
-                println!("[*] Reflecting committed memory pages from shadow process...");
-                let regions = shadow.read_committed_regions();
-                for r in &regions {
-                    guest_mem.map_virtual_memory(r.base_address, r.size, Some(&r.data), hypervisor::paging::PAGE_WRITABLE);
-                    handlers::syscall::vad_seed(r.base_address, r.size as u64, r.alloc_base, r.alloc_protect, r.protect,
-                        handlers::syscall::MEM_COMMIT, r.mem_type);
-                }
-                println!("[+] Reflected committed host memory regions into guest page tables");
-
-                println!("[*] Modules of the shadow process: {}", bypasses::loader::list_modules64(&guest_mem, teb_address)
-                    .iter().map(|(n, b)| format!("{}@{:#x}", n, b)).collect::<Vec<_>>().join(", "));
-
-                // Restore pristine on-disk .text for core DLLs to strip any inline hooks
-                let h_ntdll = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"ntdll.dll\0".as_ptr()) } as u64;
-                let h_kbase = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"KernelBase.dll\0".as_ptr()) } as u64;
-                if h_ntdll != 0 {
-                    let _ = restore_clean_dll_text(&mut guest_mem, "C:\\Windows\\System32\\ntdll.dll", h_ntdll);
-                }
-                if h_kbase != 0 {
-                    let _ = restore_clean_dll_text(&mut guest_mem, "C:\\Windows\\System32\\KernelBase.dll", h_kbase);
-                }
-
-                let mut peb_ptr_bytes = [0u8; 8];
-                let peb_address = if guest_mem.read_gva(teb_address + 0x60, &mut peb_ptr_bytes) {
-                    u64::from_le_bytes(peb_ptr_bytes)
-                } else {
-                    0
-                };
-
-                if peb_address != 0 {
-                    guest_mem.write_gva(peb_address + 0x02, &[0]); // Clear BeingDebugged
-                    guest_mem.write_gva(peb_address + 0xBC, &[0, 0, 0, 0]); // Clear NtGlobalFlag
-                    println!("[+] PEB at {:#x}: Cleared BeingDebugged & NtGlobalFlag", peb_address);
-                    // The helper was started with a hidden window. The guest must not see that in its start-up information.
-                    let mut p = [0u8; 8];
-                    if guest_mem.read_gva(peb_address + 0x20, &mut p) && u64::from_le_bytes(p) != 0 {
-                        guest_mem.write_gva(u64::from_le_bytes(p) + 0xA4, &[0u8; 8]); // WindowFlags, ShowWindowFlags
-                    }
-                }
-
-                let mut kuser = [0u8; 4096];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(0x7FFE_0000 as *const u8, kuser.as_mut_ptr(), 4096);
-                }
-                kuser[0x2D4] = 0; // Clear KdDebuggerEnabled
-                guest_mem.map_virtual_memory(0x7FFE_0000, 0x20000, Some(&kuser), hypervisor::paging::PAGE_WRITABLE);
-                handlers::syscall::vad_seed(0x7FFE_0000, 0x1000, 0x7FFE_0000, 0x02, 0x02, handlers::syscall::MEM_COMMIT, handlers::syscall::MEM_PRIVATE);
-                guest_mem.map_virtual_memory(0xFFFF_F780_0000_0000, 4096, Some(&kuser), hypervisor::paging::PAGE_WRITABLE);
-                println!("[+] Mapped KUSER_SHARED_DATA at 0x7FFE0000 and 0xFFFFF78000000000 (KdDebuggerEnabled = 0)");
-
-                if peb_address != 0 {
-                    if target_type == TargetType::Exe {
-                        guest_mem.write_gva(peb_address + 0x10, &image_base.to_le_bytes());
-                        println!("[+] PEB at {:#x}: Set ImageBaseAddress to {:#x}", peb_address, image_base);
-                    }
-
-                    let mut proc_heap_bytes = [0u8; 8];
-                    if guest_mem.read_gva(peb_address + 0x30, &mut proc_heap_bytes) {
-                        let proc_heap = u64::from_le_bytes(proc_heap_bytes);
-                        if proc_heap != 0 {
-                            guest_mem.write_gva(proc_heap + 0x70, &2u32.to_le_bytes()); // HEAP_GROWABLE
-                            guest_mem.write_gva(proc_heap + 0x74, &0u32.to_le_bytes()); // ForceFlags = 0
-                            println!("[+] Patched ProcessHeap at {:#x}: Flags=0x2, ForceFlags=0", proc_heap);
-                        }
-                    }
-
-                    guest_mem.write_gva(peb_address + 0x118, &10u32.to_le_bytes());
-                    guest_mem.write_gva(peb_address + 0x11C, &0u32.to_le_bytes());
-                    guest_mem.write_gva(peb_address + 0x120, &26100u16.to_le_bytes());
-                    guest_mem.write_gva(peb_address + 0x122, &0u16.to_le_bytes());
-                    guest_mem.write_gva(peb_address + 0x124, &2u32.to_le_bytes());
-
-                }
-
-                // Map target PE headers & sections into guest virtual memory
-                let header_size = pe.header.optional_header.map(|h| h.windows_fields.size_of_headers as usize).unwrap_or(0x1000);
-                guest_mem.map_virtual_memory(image_base, header_size, Some(&target_bytes[..header_size.min(target_bytes.len())]), hypervisor::paging::PAGE_WRITABLE);
-                for section in &pe.sections {
-                    let sec_vaddr = image_base + section.virtual_address as u64;
-                    let sec_vsize = section.virtual_size as usize;
-                    let sec_raw_offset = section.pointer_to_raw_data as usize;
-                    let sec_raw_size = section.size_of_raw_data as usize;
-                    let data = if sec_raw_offset < target_bytes.len() {
-                        let copy_len = sec_raw_size.min(target_bytes.len() - sec_raw_offset);
-                        Some(&target_bytes[sec_raw_offset..sec_raw_offset + copy_len])
-                    } else {
-                        None
-                    };
-                    guest_mem.map_virtual_memory(sec_vaddr, sec_vsize.max(4096), data, hypervisor::paging::PAGE_WRITABLE);
-                }
-                println!("[+] Target PE mapped into guest virtual memory at {:#x}", image_base);
-
-                // Addon Hook: on_guest_setup
-                let mut setup_ctx = template::GuestSetupContext {
-                    guest_mem: &mut guest_mem,
-                    target_path: &args.target,
-                    target_bytes: &target_bytes,
-                    target_type,
-                    image_base,
-                    entry_point: target_entry,
-                    image_size: img_size,
-                    peb_address,
-                    teb_address,
-                };
-                addon.on_guest_setup(&mut setup_ctx)?;
-
-                if peb_address != 0 {
-                    if wrong::is("peb-debugged") { guest_mem.write_gva(peb_address + 2, &[1]); }
-                    if wrong::is("nt-global-flag") { guest_mem.write_gva(peb_address + 0xBC, &[0x70]); }
-                    if wrong::is("heap-flags") {
-                        let mut h = [0u8; 8];
-                        guest_mem.read_gva(peb_address + 0x30, &mut h);
-                        let h = u64::from_le_bytes(h);
-                        guest_mem.write_gva(h + 0x70, &0x4000_0062u32.to_le_bytes());
-                        guest_mem.write_gva(h + 0x74, &0x4000_0060u32.to_le_bytes());
-                    }
-                }
-                if wrong::is("shared-kd") { guest_mem.write_gva(0x7FFE_02D4, &[3]); }
-                if wrong::is("own-file") { guest_mem.write_gva(0x2_3000_0000 + target_bytes.len() as u64 / 2, &[0xCC; 16]); }
-                if wrong::is("image-memory") {
-                    // the last file-backed section, in the middle: protector code or packed data
-                    if let Some(s) = pe.sections.iter().rev().find(|s| s.size_of_raw_data > 0x10000) {
-                        guest_mem.write_gva(image_base + s.virtual_address as u64 + s.size_of_raw_data as u64 / 2, &[0xCC; 4]);
-                    }
-                }
-
-                // Stack top below KUSER_SHARED_DATA (0x7FFE0000..0x80000000). It was 0x7FFF0000, so mapping the stack
-                // replaced KUSER_SHARED_DATA with zero pages (Cookie = 0: every RtlDecodeSystemPointer in the guest's
-                // ntdll returned the encoded value and the loader jumped to it; also NtMajorVersion, NtSystemRoot ...).
-                let guest_stack = 0x0000_0000_7FFD_0000u64;
-                guest_mem.map_virtual_memory(guest_stack - 0x100000, 0x100000, None, hypervisor::paging::PAGE_WRITABLE);
-                // The TEB is a copy of the shadow process's TEB, so NT_TIB still describes notepad's stack. MSVC
-                // __chkstk (gs:[10h] = StackLimit) then probes page by page from notepad's StackLimit down to the guest
-                // RSP through unmapped memory: endless #PF. Describe the guest stack.
-                if teb_address != 0 {
-                    guest_mem.write_gva(teb_address + 0x08, &guest_stack.to_le_bytes());              // StackBase
-                    guest_mem.write_gva(teb_address + 0x10, &(guest_stack - 0x100000).to_le_bytes()); // StackLimit
-                    guest_mem.write_gva(teb_address + 0x1478, &(guest_stack - 0x100000).to_le_bytes()); // DeallocationStack
-                    println!("[+] TEB NT_TIB stack set to guest stack [{:#x}..{:#x}]", guest_stack - 0x100000, guest_stack);
-                }
-                handlers::syscall::vad_seed(guest_stack - 0x100000, 0x100000, guest_stack - 0x100000, 0x04, 0x04,
-                    handlers::syscall::MEM_COMMIT, handlers::syscall::MEM_PRIVATE);
-                seed_image_vad(&pe, image_base, img_size as u64);
-                handlers::syscall::vad_seed(DLL_RETURN_TRAP, 0x1000, DLL_RETURN_TRAP, 0x20, 0x20,
-                    handlers::syscall::MEM_COMMIT, handlers::syscall::MEM_PRIVATE);
-
-                let (entry_rsp, rcx_val, rdx_val, r8_val) = if target_type == TargetType::Dll {
-                    let entry_rsp = guest_stack - 0x28;
-                    guest_mem.map_virtual_memory(DLL_RETURN_TRAP, 4096, None, hypervisor::paging::PAGE_WRITABLE);
-                    guest_mem.write_gva(DLL_RETURN_TRAP, &[0xE6, 0x78]); // out 0x78, al
-                    guest_mem.write_gva(entry_rsp, &DLL_RETURN_TRAP.to_le_bytes());
-                    println!("[+] DllMain invocation configured: RCX={:#x}, RDX=1 (DLL_PROCESS_ATTACH), Return Trap={:#x}",
-                        image_base, DLL_RETURN_TRAP);
-                    (entry_rsp, image_base, 1u64, 0u64)
-                } else {
-                    // kernel32!BaseThreadInitThunk CALLs the entry point: RSP = 8 mod 16, RCX = PEB, RDX = entry point.
-                    // With RSP = 0 mod 16 every aligned SSE save (movaps) in a Windows DLL raises #GP.
-                    let entry_rsp = guest_stack - 0x58;
-                    guest_mem.map_virtual_memory(DLL_RETURN_TRAP, 4096, None, hypervisor::paging::PAGE_WRITABLE);
-                    guest_mem.write_gva(DLL_RETURN_TRAP, &[0xE6, 0x78]); // out 0x78, al
-                    guest_mem.write_gva(entry_rsp, &DLL_RETURN_TRAP.to_le_bytes());
-                    (entry_rsp, peb_address, target_entry, 0u64)
-                };
-
-                println!("[+] Guest stack initialized at {:#x}", entry_rsp);
-
-                let cs = hypervisor::GdtBuilder::make_segment(hypervisor::gdt::GDT_ENTRY_USER_CODE, 0, 0xFFFF_FFFF, 0x20FB);
-                let ss = hypervisor::GdtBuilder::make_segment(guest_exception::SS_USER, 0, 0xFFFF_FFFF, 0xC0F3);
-                let ds = ss;
-                let fs = ss;
-                let gs = hypervisor::GdtBuilder::make_segment(guest_exception::SS_USER, teb_address, 0xFFFF_FFFF, 0xC0F3);
-
-                (entry_rsp, teb_address, peb_address, cs, ss, ds, fs, gs, rcx_val, rdx_val, r8_val)
-            } else {
-                // 32-bit (x86) Protected Mode within WHPX long-mode hypervisor
-                let (peb32_opt, teb32_opt) = shadow.get_wow64_peb_teb();
-                let peb_address = peb32_opt.unwrap_or(0x0021_0000);
-                let teb_address = teb32_opt.unwrap_or(0x0020_0000);
-                println!("[+] 32-bit TEB resolved: {:#x}, PEB resolved: {:#x}", teb_address, peb_address);
-
-                println!("[*] Reflecting 32-bit committed memory pages from SysWOW64 shadow process...");
-                let regions = shadow.read_committed_regions();
-                for r in &regions {
-                    if r.base_address < 0x8000_0000 {
-                        guest_mem.map_virtual_memory(r.base_address, r.size, Some(&r.data), hypervisor::paging::PAGE_WRITABLE);
-                    handlers::syscall::vad_seed(r.base_address, r.size as u64, r.alloc_base, r.alloc_protect, r.protect,
-                        handlers::syscall::MEM_COMMIT, r.mem_type);
-                    }
-                }
-                println!("[+] Reflected 32-bit committed host memory regions into guest page tables");
-
-                if peb_address != 0 {
-                    guest_mem.write_gva(peb_address + 0x02, &[0]); // Clear BeingDebugged
-                    guest_mem.write_gva(peb_address + 0x68, &[0, 0, 0, 0]); // Clear NtGlobalFlag
-                    if target_type == TargetType::Exe {
-                        guest_mem.write_gva(peb_address + 0x08, &(image_base as u32).to_le_bytes());
-                        println!("[+] PEB32 at {:#x}: Set ImageBaseAddress to {:#x}", peb_address, image_base);
-                    }
-                    println!("[+] PEB32 at {:#x}: Cleared BeingDebugged & NtGlobalFlag", peb_address);
-                }
-
-                let mut kuser = [0u8; 4096];
-                unsafe {
-                    std::ptr::copy_nonoverlapping(0x7FFE_0000 as *const u8, kuser.as_mut_ptr(), 4096);
-                }
-                kuser[0x2D4] = 0; // Clear KdDebuggerEnabled
-                guest_mem.map_virtual_memory(0x7FFE_0000, 0x20000, Some(&kuser), hypervisor::paging::PAGE_WRITABLE);
-                handlers::syscall::vad_seed(0x7FFE_0000, 0x1000, 0x7FFE_0000, 0x02, 0x02, handlers::syscall::MEM_COMMIT, handlers::syscall::MEM_PRIVATE);
-                println!("[+] Mapped KUSER_SHARED_DATA at 0x7FFE0000 (KdDebuggerEnabled = 0)");
-
-                // Map target PE headers & sections into guest virtual memory
-                let header_size = pe.header.optional_header.map(|h| h.windows_fields.size_of_headers as usize).unwrap_or(0x1000);
-                guest_mem.map_virtual_memory(image_base, header_size, Some(&target_bytes[..header_size.min(target_bytes.len())]), hypervisor::paging::PAGE_WRITABLE);
-                for section in &pe.sections {
-                    let sec_vaddr = image_base + section.virtual_address as u64;
-                    let sec_vsize = section.virtual_size as usize;
-                    let sec_raw_offset = section.pointer_to_raw_data as usize;
-                    let sec_raw_size = section.size_of_raw_data as usize;
-                    let data = if sec_raw_offset < target_bytes.len() {
-                        let copy_len = sec_raw_size.min(target_bytes.len() - sec_raw_offset);
-                        Some(&target_bytes[sec_raw_offset..sec_raw_offset + copy_len])
-                    } else {
-                        None
-                    };
-                    guest_mem.map_virtual_memory(sec_vaddr, sec_vsize.max(4096), data, hypervisor::paging::PAGE_WRITABLE);
-                }
-                println!("[+] Target 32-bit PE mapped into guest virtual memory at {:#x}", image_base);
-
-                // Addon Hook: on_guest_setup
-                let mut setup_ctx = template::GuestSetupContext {
-                    guest_mem: &mut guest_mem,
-                    target_path: &args.target,
-                    target_bytes: &target_bytes,
-                    target_type,
-                    image_base,
-                    entry_point: target_entry,
-                    image_size: img_size,
-                    peb_address,
-                    teb_address,
-                };
-                addon.on_guest_setup(&mut setup_ctx)?;
-
-                // 32-bit Guest Stack
-                let guest_stack = 0x0019_0000u64;
-                guest_mem.map_virtual_memory(guest_stack - 0x80000, 0x80000, None, hypervisor::paging::PAGE_WRITABLE);
-                // Same as the 64-bit path: NT_TIB of the copied TEB must describe the guest stack (__chkstk probes).
-                if teb_address != 0 {
-                    guest_mem.write_gva(teb_address + 0x04, &(guest_stack as u32).to_le_bytes());             // StackBase
-                    guest_mem.write_gva(teb_address + 0x08, &((guest_stack - 0x80000) as u32).to_le_bytes()); // StackLimit
-                    guest_mem.write_gva(teb_address + 0xE0C, &((guest_stack - 0x80000) as u32).to_le_bytes()); // DeallocationStack
-                    println!("[+] TEB32 NT_TIB stack set to guest stack [{:#x}..{:#x}]", guest_stack - 0x80000, guest_stack);
-                }
-                handlers::syscall::vad_seed(guest_stack - 0x80000, 0x80000, guest_stack - 0x80000, 0x04, 0x04,
-                    handlers::syscall::MEM_COMMIT, handlers::syscall::MEM_PRIVATE);
-                seed_image_vad(&pe, image_base, img_size as u64);
-                handlers::syscall::vad_seed(DLL_RETURN_TRAP_32, 0x1000, DLL_RETURN_TRAP_32, 0x20, 0x20,
-                    handlers::syscall::MEM_COMMIT, handlers::syscall::MEM_PRIVATE);
-
-                // Map 32-bit DLL return trap page
-                guest_mem.map_virtual_memory(DLL_RETURN_TRAP_32, 4096, None, hypervisor::paging::PAGE_WRITABLE);
-                guest_mem.write_gva(DLL_RETURN_TRAP_32, &[0xE6, 0x78]); // out 0x78, al
-
-                let (entry_rsp, rcx_val, rdx_val, r8_val) = if target_type == TargetType::Dll {
-                    let entry_rsp = guest_stack - 0x1000;
-                    // stdcall parameters on stack for BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID):
-                    // [esp + 0x00] = return address (DLL_RETURN_TRAP_32)
-                    // [esp + 0x04] = hinstDLL (image_base)
-                    // [esp + 0x08] = fdwReason (DLL_PROCESS_ATTACH = 1)
-                    // [esp + 0x0C] = lpvReserved (0)
-                    guest_mem.write_gva(entry_rsp + 0x00, &(DLL_RETURN_TRAP_32 as u32).to_le_bytes());
-                    guest_mem.write_gva(entry_rsp + 0x04, &(image_base as u32).to_le_bytes());
-                    guest_mem.write_gva(entry_rsp + 0x08, &1u32.to_le_bytes());
-                    guest_mem.write_gva(entry_rsp + 0x0C, &0u32.to_le_bytes());
-                    println!("[+] 32-bit DllMain stdcall configured: stack args at {:#x}, Return Trap={:#x}",
-                        entry_rsp, DLL_RETURN_TRAP_32);
-                    (entry_rsp, image_base, 1u64, 0u64)
-                } else {
-                    let entry_rsp = guest_stack - 0x1000;
-                    guest_mem.write_gva(entry_rsp, &(DLL_RETURN_TRAP_32 as u32).to_le_bytes());
-                    (entry_rsp, 0u64, 0u64, 0u64)
-                };
-
-                println!("[+] 32-bit Guest stack initialized at {:#x}", entry_rsp);
-
-                // 32-bit Segments (IA-32e Compatibility Mode)
-                let cs = hypervisor::GdtBuilder::make_segment(hypervisor::gdt::GDT_ENTRY_USER_CODE_32, 0, 0xFFFF_FFFF, 0xC0FB);
-                let ss = hypervisor::GdtBuilder::make_segment(hypervisor::gdt::GDT_ENTRY_USER_DATA_32, 0, 0xFFFF_FFFF, 0xC0F3);
-                let ds = ss;
-                let fs = hypervisor::GdtBuilder::make_segment(hypervisor::gdt::GDT_ENTRY_USER_DATA_32, teb_address, 0xFFFF_FFFF, 0xC0F3);
-                let gs = ss;
-
-                (entry_rsp, teb_address, peb_address, cs, ss, ds, fs, gs, rcx_val, rdx_val, r8_val)
+            println!("[*] Reflecting committed memory pages from shadow process...");
+            for r in &regions {
+                guest_mem.map_virtual_memory(r.base_address, r.size, Some(&r.data), hypervisor::paging::PAGE_WRITABLE);
+                x64::syscall::vad_seed(r.base_address, r.size as u64, r.alloc_base, r.alloc_protect, r.protect,
+                    x64::syscall::MEM_COMMIT, r.mem_type);
             }
+            println!("[+] Reflected committed host memory regions into guest page tables");
+
+            println!("[*] Modules of the shadow process: {}", bypasses::loader::list_modules64(&guest_mem, teb_address)
+                .iter().map(|(n, b)| format!("{}@{:#x}", n, b)).collect::<Vec<_>>().join(", "));
+
+            // Restore pristine on-disk .text for core DLLs to strip any inline hooks
+            let h_ntdll = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"ntdll.dll\0".as_ptr()) } as u64;
+            let h_kbase = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(b"KernelBase.dll\0".as_ptr()) } as u64;
+            if h_ntdll != 0 {
+                let _ = restore_clean_dll_text(&mut guest_mem, &system::system32("ntdll.dll"), h_ntdll);
+            }
+            if h_kbase != 0 {
+                let _ = restore_clean_dll_text(&mut guest_mem, &system::system32("KernelBase.dll"), h_kbase);
+            }
+
+            let mut peb_ptr_bytes = [0u8; 8];
+            let peb_address = if guest_mem.read_gva(teb_address + 0x60, &mut peb_ptr_bytes) {
+                u64::from_le_bytes(peb_ptr_bytes)
+            } else {
+                0
+            };
+
+            if peb_address != 0 {
+                guest_mem.write_gva(peb_address + 0x02, &[0]); // Clear BeingDebugged
+                guest_mem.write_gva(peb_address + 0xBC, &[0, 0, 0, 0]); // Clear NtGlobalFlag
+                println!("[+] PEB at {:#x}: Cleared BeingDebugged & NtGlobalFlag", peb_address);
+                // The helper was started with a hidden window. The guest must not see that in its start-up information.
+                let mut p = [0u8; 8];
+                if guest_mem.read_gva(peb_address + 0x20, &mut p) && u64::from_le_bytes(p) != 0 {
+                    guest_mem.write_gva(u64::from_le_bytes(p) + 0xA4, &[0u8; 8]); // WindowFlags, ShowWindowFlags
+                }
+            }
+
+            let mut kuser = [0u8; 4096];
+            unsafe {
+                std::ptr::copy_nonoverlapping(0x7FFE_0000 as *const u8, kuser.as_mut_ptr(), 4096);
+            }
+            kuser[0x2D4] = 0; // Clear KdDebuggerEnabled
+            guest_mem.map_virtual_memory(0x7FFE_0000, 0x20000, Some(&kuser), hypervisor::paging::PAGE_WRITABLE);
+            x64::syscall::vad_seed(0x7FFE_0000, 0x1000, 0x7FFE_0000, 0x02, 0x02, x64::syscall::MEM_COMMIT, x64::syscall::MEM_PRIVATE);
+            guest_mem.map_virtual_memory(0xFFFF_F780_0000_0000, 4096, Some(&kuser), hypervisor::paging::PAGE_WRITABLE);
+            println!("[+] Mapped KUSER_SHARED_DATA at 0x7FFE0000 and 0xFFFFF78000000000 (KdDebuggerEnabled = 0)");
+
+            if peb_address != 0 {
+                if target_type == TargetType::Exe {
+                    guest_mem.write_gva(peb_address + 0x10, &image_base.to_le_bytes());
+                    println!("[+] PEB at {:#x}: Set ImageBaseAddress to {:#x}", peb_address, image_base);
+                }
+
+                let mut proc_heap_bytes = [0u8; 8];
+                if guest_mem.read_gva(peb_address + 0x30, &mut proc_heap_bytes) {
+                    let proc_heap = u64::from_le_bytes(proc_heap_bytes);
+                    if proc_heap != 0 {
+                        guest_mem.write_gva(proc_heap + 0x70, &2u32.to_le_bytes()); // HEAP_GROWABLE
+                        guest_mem.write_gva(proc_heap + 0x74, &0u32.to_le_bytes()); // ForceFlags = 0
+                        println!("[+] Patched ProcessHeap at {:#x}: Flags=0x2, ForceFlags=0", proc_heap);
+                    }
+                }
+
+                guest_mem.write_gva(peb_address + 0x118, &10u32.to_le_bytes());
+                guest_mem.write_gva(peb_address + 0x11C, &0u32.to_le_bytes());
+                guest_mem.write_gva(peb_address + 0x120, &26100u16.to_le_bytes());
+                guest_mem.write_gva(peb_address + 0x122, &0u16.to_le_bytes());
+                guest_mem.write_gva(peb_address + 0x124, &2u32.to_le_bytes());
+
+            }
+
+            // Map target PE headers & sections into guest virtual memory
+            let header_size = pe.header.optional_header.map(|h| h.windows_fields.size_of_headers as usize).unwrap_or(0x1000);
+            guest_mem.map_virtual_memory(image_base, header_size, Some(&target_bytes[..header_size.min(target_bytes.len())]), hypervisor::paging::PAGE_WRITABLE);
+            for section in &pe.sections {
+                let sec_vaddr = image_base + section.virtual_address as u64;
+                let sec_vsize = section.virtual_size as usize;
+                let sec_raw_offset = section.pointer_to_raw_data as usize;
+                let sec_raw_size = section.size_of_raw_data as usize;
+                let data = if sec_raw_offset < target_bytes.len() {
+                    let copy_len = sec_raw_size.min(target_bytes.len() - sec_raw_offset);
+                    Some(&target_bytes[sec_raw_offset..sec_raw_offset + copy_len])
+                } else {
+                    None
+                };
+                guest_mem.map_virtual_memory(sec_vaddr, sec_vsize.max(4096), data, hypervisor::paging::PAGE_WRITABLE);
+            }
+            println!("[+] Target PE mapped into guest virtual memory at {:#x}", image_base);
+
+            // Addon Hook: on_guest_setup
+            let mut setup_ctx = template::GuestSetupContext {
+                guest_mem: &mut guest_mem,
+                target_path: &args.target,
+                target_bytes: &target_bytes,
+                target_type,
+                image_base,
+                entry_point: target_entry,
+                image_size: img_size,
+                peb_address,
+                teb_address,
+            };
+            addon.on_guest_setup(&mut setup_ctx)?;
+
+            if peb_address != 0 {
+                if wrong::is("peb-debugged") { guest_mem.write_gva(peb_address + 2, &[1]); }
+                if wrong::is("nt-global-flag") { guest_mem.write_gva(peb_address + 0xBC, &[0x70]); }
+                if wrong::is("heap-flags") {
+                    let mut h = [0u8; 8];
+                    guest_mem.read_gva(peb_address + 0x30, &mut h);
+                    let h = u64::from_le_bytes(h);
+                    guest_mem.write_gva(h + 0x70, &0x4000_0062u32.to_le_bytes());
+                    guest_mem.write_gva(h + 0x74, &0x4000_0060u32.to_le_bytes());
+                }
+            }
+            if wrong::is("shared-kd") { guest_mem.write_gva(0x7FFE_02D4, &[3]); }
+            if wrong::is("own-file") { guest_mem.write_gva(0x2_3000_0000 + target_bytes.len() as u64 / 2, &[0xCC; 16]); }
+            if wrong::is("image-memory") {
+                // the last file-backed section, in the middle: protector code or packed data
+                if let Some(s) = pe.sections.iter().rev().find(|s| s.size_of_raw_data > 0x10000) {
+                    guest_mem.write_gva(image_base + s.virtual_address as u64 + s.size_of_raw_data as u64 / 2, &[0xCC; 4]);
+                }
+            }
+
+            // Stack top below KUSER_SHARED_DATA (0x7FFE0000..0x80000000). It was 0x7FFF0000, so mapping the stack
+            // replaced KUSER_SHARED_DATA with zero pages (Cookie = 0: every RtlDecodeSystemPointer in the guest's
+            // ntdll returned the encoded value and the loader jumped to it; also NtMajorVersion, NtSystemRoot ...).
+            let guest_stack = GUEST_STACK_TOP;
+            guest_mem.map_virtual_memory(guest_stack - 0x100000, 0x100000, None, hypervisor::paging::PAGE_WRITABLE);
+            // The TEB is a copy of the shadow process's TEB, so NT_TIB still describes notepad's stack. MSVC
+            // __chkstk (gs:[10h] = StackLimit) then probes page by page from notepad's StackLimit down to the guest
+            // RSP through unmapped memory: endless #PF. Describe the guest stack.
+            if teb_address != 0 {
+                guest_mem.write_gva(teb_address + 0x08, &guest_stack.to_le_bytes());              // StackBase
+                guest_mem.write_gva(teb_address + 0x10, &(guest_stack - 0x100000).to_le_bytes()); // StackLimit
+                guest_mem.write_gva(teb_address + 0x1478, &(guest_stack - 0x100000).to_le_bytes()); // DeallocationStack
+                println!("[+] TEB NT_TIB stack set to guest stack [{:#x}..{:#x}]", guest_stack - 0x100000, guest_stack);
+            }
+            x64::syscall::vad_seed(guest_stack - 0x100000, 0x100000, guest_stack - 0x100000, 0x04, 0x04,
+                x64::syscall::MEM_COMMIT, x64::syscall::MEM_PRIVATE);
+            seed_image_vad(&pe, image_base, img_size as u64);
+            x64::syscall::vad_seed(DLL_RETURN_TRAP, 0x1000, DLL_RETURN_TRAP, 0x20, 0x20,
+                x64::syscall::MEM_COMMIT, x64::syscall::MEM_PRIVATE);
+
+            let (entry_rsp, rcx_val, rdx_val, r8_val) = if target_type == TargetType::Dll {
+                let entry_rsp = guest_stack - 0x28;
+                guest_mem.map_virtual_memory(DLL_RETURN_TRAP, 4096, None, hypervisor::paging::PAGE_WRITABLE);
+                guest_mem.write_gva(DLL_RETURN_TRAP, &[0xE6, 0x78]); // out 0x78, al
+                guest_mem.write_gva(entry_rsp, &DLL_RETURN_TRAP.to_le_bytes());
+                println!("[+] DllMain invocation configured: RCX={:#x}, RDX=1 (DLL_PROCESS_ATTACH), Return Trap={:#x}",
+                    image_base, DLL_RETURN_TRAP);
+                (entry_rsp, image_base, 1u64, 0u64)
+            } else {
+                // kernel32!BaseThreadInitThunk CALLs the entry point: RSP = 8 mod 16, RCX = PEB, RDX = entry point.
+                // With RSP = 0 mod 16 every aligned SSE save (movaps) in a Windows DLL raises #GP.
+                let entry_rsp = guest_stack - 0x58;
+                guest_mem.map_virtual_memory(DLL_RETURN_TRAP, 4096, None, hypervisor::paging::PAGE_WRITABLE);
+                guest_mem.write_gva(DLL_RETURN_TRAP, &[0xE6, 0x78]); // out 0x78, al
+                guest_mem.write_gva(entry_rsp, &DLL_RETURN_TRAP.to_le_bytes());
+                (entry_rsp, peb_address, target_entry, 0u64)
+            };
+
+            println!("[+] Guest stack initialized at {:#x}", entry_rsp);
+
+            let cs = hypervisor::GdtBuilder::make_segment(hypervisor::gdt::GDT_ENTRY_USER_CODE, 0, 0xFFFF_FFFF, 0x20FB);
+            let ss = hypervisor::GdtBuilder::make_segment(x64::exception::SS_USER, 0, 0xFFFF_FFFF, 0xC0F3);
+            let ds = ss;
+            let fs = ss;
+            let gs = hypervisor::GdtBuilder::make_segment(x64::exception::SS_USER, teb_address, 0xFFFF_FFFF, 0xC0F3);
+
+            (entry_rsp, teb_address, peb_address, cs, ss, ds, fs, gs, rcx_val, rdx_val, r8_val)
         }
     };
 
     // The original code section is no-execute, its first instruction fetch is the OEP.
     let own_name = args.target.file_name().unwrap_or_default().to_string_lossy().to_string();
+    x86::syscall::set_own_name(&own_name);
     let mut outcome = runner::Outcome { oep: None, text_filled: 0, reason: "stopped before the entry point".into(), trace: Vec::new() };
     let n = guest_mem.set_no_execute(code_bounds.0, code_bounds.1 - code_bounds.0, true);
     println!("[+] Original code [{:#x}..{:#x}] set no-execute ({} pages): the first fetch from it is the entry point", code_bounds.0, code_bounds.1, n);
@@ -1031,6 +1221,11 @@ the file is not packed, or an unsupported packer runs from that section".into())
             format!("Failed to set initial vCPU register: {:#x}", hr)
         })?;
     }
+    if gate32.is_some() {
+        for (n, v) in [(WHvX64RegisterRax, target_entry), (WHvX64RegisterRbx, _peb_address)] {
+            x64::exception::set64(&vcpu, n, v);
+        }
+    }
     println!("[+] Initial vCPU state configured: RIP = {:#x}, RSP = {:#x}, RCX = {:#x}, RDX = {:#x}",
         target_entry, entry_rsp, initial_rcx, initial_rdx);
 
@@ -1125,7 +1320,7 @@ the file is not packed, or an unsupported packer runs from that section".into())
     let mut rip_hist: HashMap<u64, u64> = HashMap::new();
     let mut sample_count = 0u64;
 
-    let mut syscall_handler = handlers::SyscallHandler::new(smbios_data, bypasses::loader::system_image_size("ntdll.dll"),
+    let mut syscall_handler = x64::syscall::SyscallHandler::new(smbios_data, bypasses::loader::system_image_size("ntdll.dll"),
         bypasses::loader::system_image_size("kernel32.dll"), bypasses::loader::system_image_size("KernelBase.dll"), target_bytes.clone());
     // --run-threads state: threads started so far, TEB whose NT_TIB stack fields follow the running thread
     let mut threads_started = 0u32;
@@ -1148,7 +1343,13 @@ the file is not packed, or an unsupported packer runs from that section".into())
     }
     println!("=======================================================\n");
 
-    let exception_dispatcher = guest_exception::dispatcher_address();
+    let exception_dispatcher = x64::exception::dispatcher_address();
+    let dispatcher32 = gate32.as_ref().map(|g| g.dispatcher);
+    let deliver = |vcpu: &hypervisor::Vcpu, mem: &mut hypervisor::GuestMemoryManager, at: &x64::exception::Interrupted,
+        ex: &x64::exception::Exception| match dispatcher32 {
+        Some(d) => x86::exception::deliver(vcpu, mem, d, at, ex),
+        None => x64::exception::deliver(vcpu, mem, exception_dispatcher, at, ex),
+    };
     let call_names = trace_id::syscall_names();
     let mut step_count = 0u64;
     let mut cpuid_count = 0u64;
@@ -1170,6 +1371,63 @@ the file is not packed, or an unsupported packer runs from that section".into())
     let t_start = std::time::Instant::now();
     let mut last_fault_rip = 0u64;
     let mut repeat_fault_count = 0u64;
+    // --run-original: set once the entry point was reached
+    let mut ran_on = false;
+    let mut api_trace: Option<x86::api_trace::ApiTrace> = None;
+    let mut api_trace64: Option<x64::api_trace::ApiTrace64> = None;
+    let mut threads64: Option<x64::threads::Threads> = None;
+    let mut map: Option<coverage::Map> = None;
+    // pieces of the protector that ran in the original code section before the entry point
+    let mut borrowed = 0u32;
+    let mut gate: Option<entry::Gate> = None;
+    let listed = coverage_list(&args)?;
+    let mut watch: Option<watch::Watch> = None;
+    let wanted: Vec<watch::What> = args.watch.iter().map(|w| watch::parse(w)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+    if !wanted.is_empty() {
+        let pointer = |mem: &hypervisor::GuestMemoryManager, a: u64| {
+            let mut b = [0u8; 8];
+            if mem.read_gva(a, &mut b[..if pe.is_64 { 8 } else { 4 }]) { u64::from_le_bytes(b) } else { 0 }
+        };
+        let mut w = watch::Watch::new(pe.is_64, (image_base, image_base + img_size as u64), code_bounds);
+        let peb = if pe.is_64 { pointer(&guest_mem, _teb_address + 0x60) } else { _peb_address };
+        for x in &wanted {
+            match x {
+                watch::What::Peb => w.add(&mut guest_mem, peb, if pe.is_64 { 0x7D0 } else { 0x480 }, "peb"),
+                watch::What::Teb => w.add(&mut guest_mem, _teb_address, if pe.is_64 { 0x1838 } else { 0x1000 }, "teb"),
+                watch::What::Shared => w.add(&mut guest_mem, 0x7FFE_0000, 0x1000, "shared"),
+                watch::What::Heap => { let h = pointer(&guest_mem, peb + if pe.is_64 { 0x30 } else { 0x18 }); w.add(&mut guest_mem, h, 0x300, "heap") }
+                watch::What::At(a, n) => w.add(&mut guest_mem, *a, *n, &format!("{:#x}", a)),
+                watch::What::Rva(a, n) => w.add(&mut guest_mem, image_base + a, *n, &format!("image+{:#x}", a)),
+                watch::What::Data | watch::What::Input => {}
+            }
+        }
+        watch = Some(w);
+        if wanted.iter().any(|x| matches!(x, watch::What::Data | watch::What::Input)) && (!args.run_original || listed.is_none()) {
+            eprintln!("[!] --watch auto, data and input only act behind the entry point: add --run-original and --coverage auto");
+        }
+    }
+    let mut follow: Option<follow::Follow> = None;
+    let to_follow = args.follow.as_deref().map(follow::parse).transpose()?;
+    let patches: Vec<(u64, Vec<u8>)> = args.patch.iter().map(|p| parse_patch(p)).collect::<Result<_, _>>()?;
+    if !patches.is_empty() && !args.run_original {
+        eprintln!("[!] --patch only acts behind the entry point: add --run-original");
+    }
+    if to_follow.is_some() && (!args.run_original || listed.is_none()) {
+        eprintln!("[!] --follow only acts behind the entry point: add --run-original and --coverage auto");
+    }
+    let call_exports: Vec<(String, [u64; 4])> = args.call_export.iter().map(|s| parse_call_export(s)).collect::<Result<_, _>>()?;
+    let mut exports_called = 0usize;
+    if !call_exports.is_empty() {
+        if !args.run_original {
+            return Err("--call-export needs --run-original (it calls the export after the entry point returns)".into());
+        }
+        if target_type != TargetType::Dll || !pe.is_64 {
+            return Err("--call-export is only for a 64-bit DLL".into());
+        }
+    }
+    let watch_input = wanted.iter().any(|x| matches!(x, watch::What::Input));
+    let mut return_breaks: Vec<u64> = Vec::new();
+    let watch_data = wanted.iter().any(|x| matches!(x, watch::What::Data));
 
     loop {
         let exit_ctx = match vcpu.run() {
@@ -1226,18 +1484,30 @@ the file is not packed, or an unsupported packer runs from that section".into())
                 // it. Protectors run `pushfq / or TF / popfq / cpuid` and look at where the trap arrives.
                 let mut v = [unsafe { std::mem::zeroed() }; 3];
                 let _ = vcpu.get_registers(&[WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRflags], &mut v);
-                let mut at = unsafe { guest_exception::Interrupted { rip: v[0].Reg64, rsp: v[1].Reg64, rflags: v[2].Reg64 } };
-                if trace_state != 1 && at.rflags & 0x100 != 0 && !wrong::is("trap-cpuid") {
+                let mut at = unsafe { x64::exception::Interrupted { rip: v[0].Reg64, rsp: v[1].Reg64, rflags: v[2].Reg64 } };
+                if trace_state != 1 && at.rflags & 0x100 != 0 && !follow.as_ref().is_some_and(|f| f.is_running()) && !wrong::is("trap-cpuid") {
                     exception_count += 1;
                     println!("[Exception] single step after CPUID -> {:#x} (RVA +{:#x})", at.rip, at.rip.wrapping_sub(image_base));
-                    if let Some(ex) = guest_exception::from_cpu(1, 0, 0, &mut at) {
-                        guest_exception::deliver(&vcpu, &mut guest_mem, exception_dispatcher, &at, &ex);
+                    if let Some(ex) = x64::exception::from_cpu(1, 0, 0, &mut at) {
+                        deliver(&vcpu, &mut guest_mem, &at, &ex);
                     }
                 }
             }
 
             WHvRunVpExitReasonX64IoPortAccess => {
                 let io_access = unsafe { exit_ctx.Anonymous.IoPortAccess };
+                if let Some(gate) = gate32.as_mut().filter(|g| io_access.PortNumber == 0x77 && exit_ctx.VpContext.Rip == g.address) {
+                    syscall_count += 1;
+                    match x86::gate::on_call(gate, &vcpu, &mut guest_mem, &mut syscall_handler, &mut *addon, &call_names,
+                        syscall_count, (image_base, img_size)) {
+                        x86::gate::Next::Go => continue,
+                        x86::gate::Next::Stop(why) => {
+                            outcome.reason = why;
+                            println!("{}: {}", stop_message(ran_on), outcome.reason);
+                            break;
+                        }
+                    }
+                }
                 if io_access.PortNumber == 0x77 {
                     syscall_count += 1;
 
@@ -1255,27 +1525,12 @@ the file is not packed, or an unsupported packer runs from that section".into())
                     let _ = vcpu.get_registers(&names, &mut vals);
 
                     let ssn = unsafe { vals[0].Reg64 } as u32;
-                    let mut r10 = unsafe { vals[1].Reg64 };
-                    let mut rdx = unsafe { vals[2].Reg64 };
-                    let mut r8  = unsafe { vals[3].Reg64 };
-                    let mut r9  = unsafe { vals[4].Reg64 };
+                    let r10 = unsafe { vals[1].Reg64 };
+                    let rdx = unsafe { vals[2].Reg64 };
+                    let r8  = unsafe { vals[3].Reg64 };
+                    let r9  = unsafe { vals[4].Reg64 };
                     let rip = unsafe { vals[5].Reg64 };
                     let rsp = unsafe { vals[6].Reg64 };
-
-                    if !pe.is_64 {
-                        let mut stack_top = [0u8; 16];
-                        guest_mem.read_gva(rsp, &mut stack_top);
-                        if syscall_count >= 20 && syscall_count <= 40 {
-                            println!("    [SYSCALL #{}] SSN={:#x} RIP={:#x} RSP={:#x} Stack: {:02x?}", syscall_count, ssn, rip, rsp, stack_top);
-                        }
-                        let mut args32 = [0u8; 16];
-                        if guest_mem.read_gva(rsp + 4, &mut args32) {
-                            r10 = u32::from_le_bytes(args32[0..4].try_into().unwrap()) as u64;
-                            rdx = u32::from_le_bytes(args32[4..8].try_into().unwrap()) as u64;
-                            r8  = u32::from_le_bytes(args32[8..12].try_into().unwrap()) as u64;
-                            r9  = u32::from_le_bytes(args32[12..16].try_into().unwrap()) as u64;
-                        }
-                    }
 
                     let sys_ctx = template::SyscallContext {
                         ssn,
@@ -1302,25 +1557,25 @@ the file is not packed, or an unsupported packer runs from that section".into())
                     if ssn == 0x0F && r10 == 0xdead_c0de && wrong::is("close-exception") {
                         let mut v = [unsafe { std::mem::zeroed() }; 2];
                         let _ = vcpu.get_registers(&[WHvX64RegisterRcx, WHvX64RegisterR11], &mut v);
-                        let at = unsafe { guest_exception::Interrupted { rip: v[0].Reg64, rsp, rflags: v[1].Reg64 } };
-                        let ex = guest_exception::Exception { code: 0xC000_0008, address: at.rip, params: vec![] };
-                        if guest_exception::deliver(&vcpu, &mut guest_mem, exception_dispatcher, &at, &ex) { continue; }
+                        let at = unsafe { x64::exception::Interrupted { rip: v[0].Reg64, rsp, rflags: v[1].Reg64 } };
+                        let ex = x64::exception::Exception { code: 0xC000_0008, address: at.rip, params: vec![] };
+                        if x64::exception::deliver(&vcpu, &mut guest_mem, exception_dispatcher, &at, &ex) { continue; }
                     }
 
                     // NtContinue / NtContinueEx / NtRaiseException replace the whole register set
-                    if pe.is_64 && matches!(ssn, 0x43 | 0xA5 | 0x175) {
+                    if matches!(ssn, 0x43 | 0xA5 | 0x175) {
                         let ok = if ssn == 0x175 {
                             let mut c = [0u8; 4];
                             guest_mem.read_gva(r10, &mut c);
                             println!("[Exception] NtRaiseException code {:#x}, first chance {}", u32::from_le_bytes(c), r8 != 0);
-                            r8 & 0xFF != 0 && guest_exception::deliver_given(&vcpu, &mut guest_mem, exception_dispatcher, r10, rdx)
+                            r8 & 0xFF != 0 && x64::exception::deliver_given(&vcpu, &mut guest_mem, exception_dispatcher, r10, rdx)
                         } else {
-                            guest_exception::resume_context(&vcpu, &guest_mem, r10)
+                            x64::exception::resume_context(&vcpu, &guest_mem, r10)
                                 .map(|to| println!("[Exception] NtContinue -> {:#x} (RVA {:+#x})", to, to.wrapping_sub(image_base) as i64)).is_some()
                         };
                         if !ok {
                             outcome.reason = "an exception nobody handled (second chance)".into();
-                            println!("[-] TEMPLATE FAILED: {}", outcome.reason);
+                            println!("{}: {}", stop_message(ran_on), outcome.reason);
                             break;
                         }
                         continue;
@@ -1338,12 +1593,6 @@ the file is not packed, or an unsupported packer runs from that section".into())
                         for (n, v) in write_names.iter().zip(write_vals.iter()) {
                             vcpu.set_registers(&[*n], &[*v]).map_err(|hr| format!("Failed to set register: {:#x}", hr))?;
                         }
-                    } else if !pe.is_64 {
-                        // Default 32-bit fallback: return STATUS_SUCCESS
-                        let _ = vcpu.set_registers(&[WHvX64RegisterRax, WHvX64RegisterRip], &[
-                            WHV_REGISTER_VALUE { Reg64: 0 },
-                            WHV_REGISTER_VALUE { Reg64: rip + 2 },
-                        ]);
                     } else {
                         // 2. Fall back to default hypervisor syscall handler
                         syscall_handler.handle_syscall(&vcpu, &mut guest_mem).map_err(|e| format!("Syscall handler error: {:#x}", e))?;
@@ -1351,9 +1600,21 @@ the file is not packed, or an unsupported packer runs from that section".into())
 
                     if ssn == 0x176 || syscall_handler.process_terminated {
                         outcome.reason = if ssn == 0x176 { format!("the protector showed an error message: '{}'", syscall_handler.last_message.replace(['\r', '\n'], " ")) }
-                            else { "the protector ended the process".into() };
-                        println!("[-] TEMPLATE FAILED: {}", outcome.reason);
+                            else if ran_on { "the program ended the process".into() } else { syscall_handler.protector_ended() };
+                        println!("{}: {}", stop_message(ran_on), outcome.reason);
                         break;
+                    }
+                    if let Some(t) = threads64.as_mut() {
+                        // the stub returns with sysretq: RIP from RCX, RFLAGS from R11
+                        let mut v = [unsafe { std::mem::zeroed() }; 2];
+                        let _ = vcpu.get_registers(&[WHvX64RegisterRcx, WHvX64RegisterR11], &mut v);
+                        let at = unsafe { x64::exception::Interrupted { rip: v[0].Reg64, rsp, rflags: v[1].Reg64 } };
+                        if !t.after_call(&vcpu, &mut guest_mem, &sys_ctx, &at) {
+                            outcome.reason = "the last thread that could run has ended".into();
+                            println!("{}: {}", stop_message(ran_on), outcome.reason);
+                            break;
+                        }
+                        if let Some(a) = api_trace64.as_mut() { a.teb = t.teb(); }
                     }
 
                 } else if io_access.PortNumber == 0x78 {
@@ -1361,12 +1622,19 @@ the file is not packed, or an unsupported packer runs from that section".into())
                     let _ = vcpu.get_registers(&[WHvX64RegisterRip], std::slice::from_mut(&mut rip_val));
                     let rip = unsafe { rip_val.Reg64 };
 
+                    if target_type == TargetType::Exe && (DLL_RETURN_TRAP_32..DLL_RETURN_TRAP_32 + 8).contains(&rip) {
+                        outcome.reason = "the entry point returned without running the original code".into();
+                        println!("{}: {}", stop_message(ran_on), outcome.reason);
+                        break;
+                    }
                     // Check if DLL return trap was reached (both 64-bit and 32-bit)
                     if target_type == TargetType::Dll && ((rip >= DLL_RETURN_TRAP && rip <= DLL_RETURN_TRAP + 8) || (rip >= DLL_RETURN_TRAP_32 && rip <= DLL_RETURN_TRAP_32 + 8)) {
                         let mut rax_v = unsafe { std::mem::zeroed() };
                         let _ = vcpu.get_registers(&[WHvX64RegisterRax], std::slice::from_mut(&mut rax_v));
                         let rax = unsafe { rax_v.Reg64 };
-                        if threads_started == 0 {
+                        if exports_called > 0 {
+                            println!("\n[*** --call-export: {} RETURNED (RAX = {:#x}) ***]\n", call_exports[exports_called - 1].0, rax);
+                        } else if threads_started == 0 {
                             println!("\n=======================================================");
                             println!("[*** DllMain(DLL_PROCESS_ATTACH) RETURNED (Status in RAX)! DLL INITIALIZATION COMPLETE ***]");
                             println!("=======================================================\n");
@@ -1374,15 +1642,15 @@ the file is not packed, or an unsupported packer runs from that section".into())
                             println!("\n[*** Thread #{} RETURNED (exit code {:#x}) ***]\n", threads_started, rax);
                         }
                         // --run-threads (64-bit): start the next queued thread on the thread stack, same return trap
-                        if args.run_threads && pe.is_64 && !syscall_handler.pending_threads.is_empty() {
+                        if exports_called == 0 && args.run_threads && pe.is_64 && !syscall_handler.pending_threads.is_empty() {
                             let (start, arg) = syscall_handler.pending_threads.remove(0);
                             threads_started += 1;
                             if threads_started == 1 {
                                 guest_mem.map_virtual_memory(THREAD_STACK_TOP - THREAD_STACK_SIZE, THREAD_STACK_SIZE as usize, None,
                                     hypervisor::paging::PAGE_WRITABLE);
-                                syscall_handler.vad.push(handlers::syscall::VadEntry { base: THREAD_STACK_TOP - THREAD_STACK_SIZE,
+                                syscall_handler.vad.push(x64::syscall::VadEntry { base: THREAD_STACK_TOP - THREAD_STACK_SIZE,
                                     size: THREAD_STACK_SIZE, alloc_base: THREAD_STACK_TOP - THREAD_STACK_SIZE, alloc_protect: 0x04,
-                                    protect: 0x04, state: handlers::syscall::MEM_COMMIT, mem_type: handlers::syscall::MEM_PRIVATE });
+                                    protect: 0x04, state: x64::syscall::MEM_COMMIT, mem_type: x64::syscall::MEM_PRIVATE });
                             }
                             // thread entry: RSP = 8 mod 16, return address = the trap
                             let rsp = THREAD_STACK_TOP - 0x38;
@@ -1398,6 +1666,48 @@ the file is not packed, or an unsupported packer runs from that section".into())
                                 WHV_REGISTER_VALUE { Reg64: arg },
                             ]);
                             continue;
+                        }
+                        // --call-export (64-bit): once DllMain (and any --run-threads threads) have returned, call the
+                        // next chosen export, then let it run on and be logged like DllMain. It returns to the same trap.
+                        if exports_called < call_exports.len() && !ran_on {
+                            // the export would be the first code of the original section and pass for the entry point
+                            outcome.reason = "--call-export: nothing was called, the entry point returned before any original code ran".into();
+                            eprintln!("[-] {}", outcome.reason);
+                            break;
+                        }
+                        if pe.is_64 && exports_called < call_exports.len() {
+                            let (name, cargs) = &call_exports[exports_called];
+                            match x64::api_trace::export(&guest_mem, image_base, name) {
+                                Some(addr) => {
+                                    let mut rsp_v = unsafe { std::mem::zeroed() };
+                                    let _ = vcpu.get_registers(&[WHvX64RegisterRsp], std::slice::from_mut(&mut rsp_v));
+                                    // a fresh 16-byte aligned frame below the current stack: the trap as return address
+                                    // on top, then 0x20 shadow space, so the export sees a normal call (RCX, RDX, R8, R9)
+                                    let sp = (unsafe { rsp_v.Reg64 }.saturating_sub(0x800) & !0xF).saturating_sub(8);
+                                    guest_mem.write_gva(sp, &DLL_RETURN_TRAP.to_le_bytes());
+                                    exports_called += 1;
+                                    println!("\n=======================================================");
+                                    println!("[*** --call-export: calling {} at {:#x} (RCX={:#x}, RDX={:#x}, R8={:#x}, R9={:#x}) ***]",
+                                        name, addr, cargs[0], cargs[1], cargs[2], cargs[3]);
+                                    println!("=======================================================\n");
+                                    let _ = vcpu.set_registers(
+                                        &[WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterR8, WHvX64RegisterR9],
+                                        &[WHV_REGISTER_VALUE { Reg64: addr }, WHV_REGISTER_VALUE { Reg64: sp },
+                                          WHV_REGISTER_VALUE { Reg64: cargs[0] }, WHV_REGISTER_VALUE { Reg64: cargs[1] },
+                                          WHV_REGISTER_VALUE { Reg64: cargs[2] }, WHV_REGISTER_VALUE { Reg64: cargs[3] }]);
+                                    continue;
+                                }
+                                None => {
+                                    let names = x64::api_trace::export_names(&guest_mem, image_base);
+                                    eprintln!("[-] --call-export: export '{}' not found in the unpacked image. Available exports: {}",
+                                        name, if names.is_empty() { "(none found)".to_string() } else { names.join(", ") });
+                                    outcome.reason = format!("--call-export: export '{}' not found", name);
+                                    break;
+                                }
+                            }
+                        }
+                        if exports_called > 0 {
+                            outcome.reason = format!("{} chosen export(s) called, the last returned RAX = {:#x}", exports_called, rax);
                         }
                         break;
                     }
@@ -1416,11 +1726,119 @@ the file is not packed, or an unsupported packer runs from that section".into())
                     }
                     let user_rip = u64::from_le_bytes(user_rip_bytes);
 
+                    // --watch: the program has touched a hidden page, or that one instruction has run
+                    let frame = |mem: &hypervisor::GuestMemoryManager, at: u64| {
+                        let mut b = [0u8; 8];
+                        if at >= 0x100000 { mem.read_gva(at, &mut b); } else { mem.read_phys(at, &mut b); }
+                        u64::from_le_bytes(b)
+                    };
+                    let set_frame = |mem: &mut hypervisor::GuestMemoryManager, at: u64, v: u64| {
+                        if at >= 0x100000 { mem.write_gva(at, &v.to_le_bytes()); } else { mem.write_phys(at, &v.to_le_bytes()); }
+                    };
+                    let new = match (&mut api_trace, &mut api_trace64) {
+                        (Some(t), _) => std::mem::take(&mut t.inputs),
+                        (_, Some(t)) => std::mem::take(&mut t.inputs),
+                        _ => Vec::new(),
+                    };
+                    if let Some(f) = follow.as_mut() {
+                        for (at, n, name) in new.iter().filter(|x| x.1 > 0 && x.2.starts_with("input from ")) {
+                            f.source(*at, *n, &name["input from ".len()..]);
+                        }
+                    }
+                    if let Some(w) = watch.as_mut() {
+                        w.sp = frame(&guest_mem, krsp + rip_offset + 0x18);
+                        for (at, n, name) in new.into_iter().filter(|_| watch_input) {
+                            if n == 0 { w.forget(at); } else { w.add(&mut guest_mem, at, n, &name); }
+                            x86::api_trace::flush(&vcpu);
+                        }
+                        let mut mine = false;
+                        let flags_at = krsp + rip_offset + 0x10;
+                        let flags = frame(&guest_mem, flags_at);
+                        if vec == 14 {
+                            let mut v = unsafe { std::mem::zeroed() };
+                            let _ = vcpu.get_registers(&[WHvX64RegisterCr2], std::slice::from_mut(&mut v));
+                            let sp = w.sp;
+                            let (line, function) = match (&api_trace, &api_trace64) {
+                                (Some(t), _) => (t.lines.len() + 1, t.protected.around(sp)),
+                                (_, Some(t)) => (t.lines.len() + 1, t.protected.around(sp)),
+                                _ => (0, None),
+                            };
+                            if let Some(step) = w.on_fault(&mut guest_mem, user_rip, unsafe { v.Reg64 }, flags & 0x100 != 0, line, function) {
+                                if step { set_frame(&mut guest_mem, flags_at, flags | 0x100); }
+                                mine = true;
+                            }
+                        } else if vec == 1 {
+                            if let Some(after) = w.on_step(&mut guest_mem) {
+                                x86::api_trace::flush(&vcpu);
+                                if after != watch::After::Deliver && trace_state != 1 && !args.step {
+                                    if after == watch::After::Clear { set_frame(&mut guest_mem, flags_at, flags & !0x100); }
+                                    mine = true;
+                                }
+                            }
+                        }
+                        if !mine && !w.is_idle() {
+                            // the instruction has failed for another reason
+                            w.close(&mut guest_mem);
+                            x86::api_trace::flush(&vcpu);
+                            set_frame(&mut guest_mem, flags_at, flags & !0x100);
+                        }
+                        if mine {
+                            x86::api_trace::flush(&vcpu);
+                            let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            continue;
+                        }
+                    }
+                    // --follow: the next instruction of the function
+                    if let Some(f) = follow.as_mut().filter(|f| f.is_running() && vec == 1 && !(user_rip == f.at() && return_breaks.contains(&user_rip))) {
+                        if let Some(m) = map.as_mut().filter(|m| m.is_armed(user_rip) && m.first_of_obscured(user_rip).is_none()) {
+                            let line = api_trace.as_ref().map(|t| t.lines.len()).or(api_trace64.as_ref().map(|t| t.lines.len())).unwrap_or(0) + 1;
+                            m.on_break(&mut guest_mem, user_rip, line);
+                        }
+                        let (flags, sp) = (frame(&guest_mem, krsp + 0x10), frame(&guest_mem, krsp + 0x18));
+                        let name = |a: u64| api_trace.as_ref().and_then(|t| t.names.get(&(a as u32)).cloned()).or(api_trace64.as_ref().and_then(|t| t.names.get(&a).cloned()));
+                        let before = protected::all_registers(&vcpu, sp);
+                        let (mut r, mut at, mut flags) = (before, user_rip, flags);
+                        let more = f.step(&mut guest_mem, &mut r, &mut at, &mut flags, &return_breaks, &name);
+                        set_frame(&mut guest_mem, krsp + 0x10, if more { flags | 0x100 } else { flags & !0x100 });
+                        if at != user_rip || r != before { // a loop can end where it began
+                            set_frame(&mut guest_mem, krsp, at);
+                            set_frame(&mut guest_mem, krsp + 0x18, r[4]);
+                            protected::set_all_registers(&vcpu, &r);
+                        }
+                        let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                        step_count -= 1; // it has a limit of its own
+                        continue;
+                    }
+                    let log = api_trace.as_ref().map(|t| &t.lines[..]).or(api_trace64.as_ref().map(|t| &t.lines[..])).unwrap_or(&[]);
+                    let awaited = follow.as_mut().is_some_and(|f| f.is_awaited(log));
+                    if let Some(f) = follow.as_mut().filter(|f| (f.is_outside() || awaited) && vec == 14 && user_rip >= image_base && user_rip < image_base + img_size as u64
+                        && frame(&guest_mem, krsp) & 0x10 != 0) {
+                        let (flags, sp) = (frame(&guest_mem, krsp + 0x18), frame(&guest_mem, krsp + 0x20));
+                        if f.back_inside(&guest_mem, &protected::all_registers(&vcpu, sp), user_rip, flags) {
+                            set_frame(&mut guest_mem, krsp + 0x18, flags | 0x100);
+                        }
+                    }
+                    // a virtualized function that bytecode has called comes back
+                    if vec == 1 && return_breaks.contains(&user_rip) {
+                        let sp = frame(&guest_mem, krsp + 0x18);
+                        let (protected, lines) = match (&mut api_trace, &mut api_trace64) {
+                            (Some(t), _) => (&mut t.protected, &mut t.lines),
+                            (_, Some(t)) => (&mut t.protected, &mut t.lines),
+                            _ => continue,
+                        };
+                        protected.on_switch(&vcpu, &guest_mem, user_rip, sp, None, image_base, pe.is_64, lines);
+                        return_breaks = protected.break_at_returns(&vcpu);
+                        let flags = frame(&guest_mem, krsp + 0x10) | 1 << 16; // resume flag: not the same breakpoint again
+                        set_frame(&mut guest_mem, krsp + 0x10, flags);
+                        let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                        continue;
+                    }
+
                     if user_rip == last_fault_rip {
                         repeat_fault_count += 1;
                         if repeat_fault_count >= 100 {
                             outcome.reason = format!("stuck: the instruction at {:#x} faulted {} times in a row", user_rip, repeat_fault_count);
-                            println!("[-] TEMPLATE FAILED: {}", outcome.reason);
+                            println!("{}: {}", stop_message(ran_on), outcome.reason);
                             break;
                         }
                     } else {
@@ -1436,6 +1854,65 @@ the file is not packed, or an unsupported packer runs from that section".into())
                         guest_mem.read_phys(krsp + rsp_offset, &mut interrupted_rsp_bytes);
                     }
                     let interrupted_rsp = u64::from_le_bytes(interrupted_rsp_bytes);
+                    // --coverage: a block runs for the first time. It goes on at the byte that was replaced.
+                    if vec == 3 {
+                        let line = api_trace.as_ref().map(|t| t.lines.len()).or(api_trace64.as_ref().map(|t| t.lines.len())).unwrap_or(0) + 1;
+                        if map.as_mut().is_some_and(|m| m.on_break(&mut guest_mem, user_rip.wrapping_sub(1), line)) {
+                            // --follow: the function starts here
+                            if follow.as_ref().is_some_and(|f| f.function == user_rip - 1) && map.as_ref().is_none_or(|m| m.first_of_obscured(user_rip - 1).is_none()) {
+                                let r = protected::all_registers(&vcpu, interrupted_rsp);
+                                if follow.as_mut().is_some_and(|f| f.begin(&guest_mem, &r, user_rip - 1, interrupted_rsp)) {
+                                    let flags = frame(&guest_mem, krsp + 0x10);
+                                    set_frame(&mut guest_mem, krsp + 0x10, flags | 0x100);
+                                }
+                            }
+                            // a virtualized function that starts with code of the protector: `push register` or `pushf` is carried
+                            // out here, so that the breakpoint can stay
+                            if let (Some(first), Some((protected, lines))) = (map.as_ref().and_then(|m| m.first_of_obscured(user_rip - 1)), match (&mut api_trace, &mut api_trace64) {
+                                (Some(t), _) => Some((&mut t.protected, &mut t.lines)),
+                                (_, Some(t)) => Some((&mut t.protected, &mut t.lines)),
+                                _ => None,
+                            }) {
+                                let function = user_rip - 1;
+                                let stub = protected::Stub { function, pushed: 0, next: 0 };
+                                let step = protected.on_switch(&vcpu, &guest_mem, function, interrupted_rsp, Some(stub), image_base, pe.is_64, lines);
+                                if trace_bps.is_empty() && bp_addr.is_none() {
+                                    return_breaks = protected.break_at_returns(&vcpu);
+                                }
+                                let called = matches!(step, protected::Step::Called { .. });
+                                if let (protected::Step::Called { function, arguments, .. }, Some(w)) = (step, watch.as_mut().filter(|_| watch_input)) {
+                                    w.sp = interrupted_rsp;
+                                    w.add_arguments(&mut guest_mem, function, &arguments);
+                                    x86::api_trace::flush(&vcpu);
+                                }
+                                let flags = frame(&guest_mem, krsp + 0x10) & !0x100;
+                                let sp = protected::carry_out_push(&vcpu, &mut guest_mem, &first, interrupted_rsp, flags, pe.is_64);
+                                if let Some(f) = follow.as_mut() {
+                                    let mut r = protected::all_registers(&vcpu, interrupted_rsp);
+                                    if called && f.function == function { f.begin(&guest_mem, &r, function, interrupted_rsp); }
+                                    if f.is_running() {
+                                        r[4] = sp;
+                                        let mut at = first.next_ip();
+                                        f.step(&mut guest_mem, &mut r, &mut at, &mut flags.clone(), &[first.next_ip()], &|_| None);
+                                        set_frame(&mut guest_mem, krsp + 0x10, flags | 0x100);
+                                    }
+                                }
+                                set_frame(&mut guest_mem, krsp + 0x18, sp);
+                                set_frame(&mut guest_mem, krsp, first.next_ip());
+                                let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                                continue;
+                            }
+                            let back = (user_rip - 1).to_le_bytes();
+                            if krsp >= 0x100000 { guest_mem.write_gva(krsp, &back); } else { guest_mem.write_phys(krsp, &back); }
+                            let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            continue;
+                        }
+                    }
+                    // a breakpoint inside an instruction, because data was taken for code: take it out and try again
+                    if vec != 3 && vec != 1 && map.as_mut().is_some_and(|m| m.heal(&mut guest_mem, user_rip)) {
+                        let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                        continue;
+                    }
                     if !(vec == 1 && (trace_state == 1 || args.step || trace_bps.contains(&user_rip) || bp_addr == Some(user_rip))) {
                         exception_count += 1;
                         let (mut cr2, mut err) = (0u64, 0u64);
@@ -1447,16 +1924,201 @@ the file is not packed, or an unsupported packer runs from that section".into())
                             if krsp >= 0x100000 { guest_mem.read_gva(krsp, &mut b); } else { guest_mem.read_phys(krsp, &mut b); }
                             err = u64::from_le_bytes(b);
                         }
-                        if vec == 14 && err & 0x10 != 0 && user_rip >= code_bounds.0 && user_rip < code_bounds.1 {
+                        // --coverage: the program goes from its code section into the protector or back
+                        if vec == 14 && err & 0x10 != 0 && !api_trace.as_ref().map(|t| t.in_dll).or(api_trace64.as_ref().map(|t| t.in_dll)).unwrap_or(false)
+                            && map.as_mut().is_some_and(|m| m.on_fetch(&mut guest_mem, user_rip)) {
+                            x86::api_trace::flush(&vcpu);
+                            if let Some(m) = map.as_mut() {
+                                m.saw(&mut guest_mem, user_rip, interrupted_rsp, false);
+                                let stub = m.stub(&guest_mem, user_rip, interrupted_rsp);
+                                let (protected, lines) = match (&mut api_trace, &mut api_trace64) {
+                                    (Some(t), _) => (&mut t.protected, &mut t.lines),
+                                    (_, Some(t)) => (&mut t.protected, &mut t.lines),
+                                    _ => continue,
+                                };
+                                let step = protected.on_switch(&vcpu, &guest_mem, user_rip, interrupted_rsp, stub, image_base, pe.is_64, lines);
+                                if !matches!(step, protected::Step::Nothing) && trace_bps.is_empty() && bp_addr.is_none() {
+                                    return_breaks = protected.break_at_returns(&vcpu);
+                                }
+                                if let (protected::Step::Called { function, sp, .. }, Some(f)) = (&step, follow.as_mut()) {
+                                    if f.function == *function && f.begin(&guest_mem, &protected::all_registers(&vcpu, interrupted_rsp), user_rip, *sp) {
+                                        let flags = frame(&guest_mem, krsp + 0x18);
+                                        set_frame(&mut guest_mem, krsp + 0x18, flags | 0x100);
+                                    }
+                                }
+                                if let (protected::Step::Called { function, arguments, .. }, Some(w)) = (step, watch.as_mut().filter(|_| watch_input)) {
+                                    w.sp = interrupted_rsp;
+                                    w.add_arguments(&mut guest_mem, function, &arguments);
+                                }
+                            }
+                            let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            exception_count -= 1;
+                            continue;
+                        }
+                        if let Some(t) = api_trace.as_mut().filter(|_| vec == 14 && err & 0x10 != 0) {
+                            let switched_to = gate32.as_mut().and_then(|g| g.threads.as_mut()).and_then(|t| t.switched_to.take());
+                            let next = t.on_fetch(&vcpu, &mut guest_mem, user_rip, interrupted_rsp, switched_to);
+                            if let Some(m) = map.as_mut() {
+                                if m.show(&mut guest_mem, !t.in_dll && user_rip >= code_bounds.0 && user_rip < code_bounds.1) { x86::api_trace::flush(&vcpu); }
+                                m.saw(&mut guest_mem, user_rip, interrupted_rsp, t.lines.last().is_some_and(|l| l.starts_with(&format!("enter\t{:#x}\t", user_rip))));
+                            }
+                            if matches!(next, x86::api_trace::Fetch::Again) {
+                                let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            }
+                            if !matches!(next, x86::api_trace::Fetch::NotMine) {
+                                exception_count -= 1;
+                                continue;
+                            }
+                        }
+                        if let Some(t) = threads64.as_mut().filter(|_| vec == 14 && user_rip == x64::threads::THREAD_DONE) {
+                            exception_count -= 1;
+                            if !t.end_current(&vcpu) {
+                                outcome.reason = "the last thread that could run has ended".into();
+                                println!("{}: {}", stop_message(ran_on), outcome.reason);
+                                break;
+                            }
+                            if let Some(a) = api_trace64.as_mut() { a.teb = t.teb(); }
+                            continue;
+                        }
+                        if let Some(t) = api_trace64.as_mut().filter(|_| vec == 14 && err & 0x10 != 0) {
+                            let switched_to = threads64.as_mut().and_then(|t| t.switched_to.take());
+                            let next = t.on_fetch(&vcpu, &mut guest_mem, user_rip, interrupted_rsp, switched_to);
+                            if let Some(m) = map.as_mut() {
+                                if m.show(&mut guest_mem, !t.in_dll && user_rip >= code_bounds.0 && user_rip < code_bounds.1) { x86::api_trace::flush(&vcpu); }
+                                m.saw(&mut guest_mem, user_rip, interrupted_rsp, t.lines.last().is_some_and(|l| l.starts_with(&format!("enter\t{:#x}\t", user_rip))));
+                            }
+                            if let (x86::api_trace::Fetch::ThreadEnds, Some(o)) = (&next, threads64.as_mut().filter(|o| !o.is_last())) {
+                                // without telling the DLLs, see x64/threads.rs. The last thread ends the process, in ntdll
+                                exception_count -= 1;
+                                if !o.end_current(&vcpu) {
+                                    outcome.reason = "the last thread that could run has ended".into();
+                                    println!("{}: {}", stop_message(ran_on), outcome.reason);
+                                    break;
+                                }
+                                t.teb = o.teb();
+                                continue;
+                            }
+                            if matches!(next, x86::api_trace::Fetch::Again | x86::api_trace::Fetch::ThreadEnds) {
+                                let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            }
+                            if !matches!(next, x86::api_trace::Fetch::NotMine) {
+                                exception_count -= 1;
+                                continue;
+                            }
+                        }
+                        if let Some(g) = gate.as_mut().filter(|g| g.open && vec == 14 && err & 0x10 != 0 && user_rip >= image_base && user_rip < image_base + img_size as u64) {
+                            g.set(&mut guest_mem, false); // back in the protector, the search goes on
+                            x86::api_trace::flush(&vcpu);
+                            let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            exception_count -= 1;
+                            continue;
+                        }
+                        if vec == 14 && err & 0x10 != 0 && !ran_on && user_rip >= code_bounds.0 && user_rip < code_bounds.1 {
                             let mut head = [0u8; 16];
                             guest_mem.read_gva(user_rip, &mut head);
+                            // the protector also uses this section, see entry.rs
+                            let image = (image_base, image_base + img_size as u64);
+                            if borrowed < 1_000_000 && entry::judge(&guest_mem, user_rip, interrupted_rsp, image, code_bounds, pe.is_64) == entry::Code::Protector {
+                                borrowed += 1;
+                                if borrowed <= 5 {
+                                    println!("[*] The protector runs code of its own in the original code section at {:#x} (RVA +{:#x}): {:02x?}. This is not the entry point",
+                                        user_rip, user_rip - image_base, &head[..8]);
+                                }
+                                if let Some((to, sp)) = borrowed_return(&guest_mem, &head, interrupted_rsp, pe.is_64) {
+                                    for (at, v) in [(krsp + rip_offset, to), (krsp + rsp_offset, sp)] {
+                                        if krsp >= 0x100000 { guest_mem.write_gva(at, &v.to_le_bytes()); } else { guest_mem.write_phys(at, &v.to_le_bytes()); }
+                                    }
+                                } else {
+                                    gate.get_or_insert_with(|| entry::Gate::new(&guest_mem, image, code_bounds)).set(&mut guest_mem, true);
+                                    x86::api_trace::flush(&vcpu);
+                                }
+                                let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                                exception_count -= 1;
+                                continue;
+                            }
                             println!("\n=======================================================");
                             println!("[*** OEP REACHED at {:#x} (RVA +{:#x}), first instruction of the original code: {:02x?} ***]",
                                 user_rip, user_rip - image_base, head);
                             println!("=======================================================");
+                            if entry::entry_was_moved(&guest_mem, user_rip, interrupted_rsp, image, code_bounds, pe.is_64) {
+                                println!("[*] This is __security_init_cookie: the entry point itself (a call of it and a jump) was moved into the protector");
+                            }
                             outcome.oep = Some(user_rip);
                             outcome.reason = format!("first original instruction at {:#x}", user_rip);
-                            break;
+                            if !args.run_original {
+                                break;
+                            }
+                            let p = args.out.join(format!("{}_unpacked_0x{:x}.bin", args.target.file_stem().unwrap().to_string_lossy(), image_base));
+                            dumper::PeDumper::dump_image(&guest_mem, image_base, img_size, &p)?;
+                            ran_on = true;
+                            for (at, bytes) in &patches {
+                                let mut old = vec![0u8; bytes.len()];
+                                let done = guest_mem.read_gva(image_base + at, &mut old) && guest_mem.write_gva(image_base + at, bytes);
+                                println!("[*] --patch: +{:#x} {:02x?} -> {:02x?}{}", at, old, bytes, if done { "" } else { "  FAILED, this address is not in memory" });
+                            }
+                            guest_mem.set_no_execute(code_bounds.0, code_bounds.1 - code_bounds.0, false);
+                            if pe.is_64 && gate32.is_none() {
+                                if !args.load_dll.is_empty() {
+                                    let v: Vec<&str> = args.load_dll.iter().map(|s| s.as_str()).collect();
+                                    x64::modules::ensure_imports(&mut guest_mem, _teb_address, &v);
+                                }
+                                if target_type == TargetType::Exe {
+                                    x64::modules::set_command_line(&mut guest_mem, _teb_address);
+                                    threads64 = Some(x64::threads::Threads::new(&mut guest_mem, _teb_address, image_base));
+                                }
+                                api_trace64 = x64::api_trace::ApiTrace64::start(&mut guest_mem, _teb_address, (image_base, img_size as u64), code_bounds);
+                                println!("[*] The original program runs on, calls into DLLs are {}", if api_trace64.is_some() { "logged" } else { "NOT logged (it shares a 2 MB block with a DLL)" });
+                            }
+                            if let Some(g) = gate32.as_mut() {
+                                if !syscall_handler.pending_threads.is_empty() {
+                                    println!("[*] {} threads of the protector are not run", syscall_handler.pending_threads.len());
+                                    syscall_handler.pending_threads.clear();
+                                }
+                                g.threads = Some(x86::threads::Threads::new(&mut guest_mem, gdt_gpa, g.exit_thread, g.teb, image_base));
+                                api_trace = x86::api_trace::ApiTrace::start(&mut guest_mem, _peb_address, (image_base, img_size as u64), code_bounds);
+                                println!("[*] The original program runs on, calls into DLLs are {}", if api_trace.is_some() { "logged" } else { "NOT logged (it shares a 2 MB block with a DLL)" });
+                            }
+                            x86::syscall::PROGRAM_RUNS.store(true, Ordering::Relaxed);
+                            // a program with a window gets no output handles on Windows either
+                            if target_type == TargetType::Exe && pe.header.optional_header.is_some_and(|o| o.windows_fields.subsystem == 3) {
+                                let mut b = [0u8; 8];
+                                if pe.is_64 { guest_mem.read_gva(_teb_address + 0x60, &mut b); }
+                                x86::syscall::set_output(&mut guest_mem, if pe.is_64 { u64::from_le_bytes(b) } else { _peb_address }, pe.is_64);
+                            }
+                            if let Some(list) = &listed {
+                                let mut known = vec![(user_rip, "entry".to_string())];
+                                known.extend(list.iter().map(|(a, n)| (image_base + a, n.clone())));
+                                known.extend(pe.exports.iter().map(|e| (image_base + e.rva as u64, e.name.unwrap_or("").to_string())));
+                                let pdata = pe.header.optional_header.and_then(|o| o.data_directories.get_exception_table().copied())
+                                    .map(|d| (d.virtual_address, d.size)).unwrap_or((0, 0));
+                                let other_code: Vec<(u64, u64)> = pe.sections.iter().filter(|s| s.characteristics & 0x2000_0000 != 0)
+                                    .map(|s| (image_base + s.virtual_address as u64, image_base + s.virtual_address as u64 + s.virtual_size as u64)).collect();
+                                let mut m = coverage::Map::new(&guest_mem, image_base, img_size, code_bounds, pe.is_64, &known, pdata, &other_code);
+                                m.arm(&mut guest_mem);
+                                m.show(&mut guest_mem, true);
+                                println!("[+] --coverage: {} functions with {} blocks found in the program's readable code", m.counts().0, m.counts().1);
+                                if let Some(w) = watch.as_mut().filter(|_| watch_data) {
+                                    // the program's own data: sections that hold something in memory and are no code
+                                    for s in pe.sections.iter().filter(|s| s.characteristics & 0x2000_0000 == 0) {
+                                        let name = s.name().unwrap_or("").to_string();
+                                        if (name == ".rdata" || name == ".data" || name.is_empty() || name.trim().is_empty()) && s.virtual_size > 0 {
+                                            let from = image_base + s.virtual_address as u64;
+                                            w.add(&mut guest_mem, from, s.virtual_size as u64, &format!("image+{:#x}", s.virtual_address));
+                                        }
+                                    }
+                                }
+                                if let Some(target) = to_follow.clone() {
+                                    let numbers = args.command_line.iter().flat_map(|c| c.split_whitespace()).filter_map(|w| w.parse::<u32>().ok()).filter(|n| *n > 0xFF).map(u64::from).collect();
+                                    let own: Vec<(u64, u64)> = pe.sections.iter().map(|s| (s.name().unwrap_or("").trim_end_matches('\0').to_string(), image_base + s.virtual_address as u64, s.virtual_size as u64))
+                                        .filter(|s| s.1 == code_bounds.0 || matches!(s.0.as_str(), ".rdata" | ".data" | ".bss" | ".tls" | "") || s.0.trim().is_empty())
+                                        .map(|s| (s.1, s.1 + s.2)).filter(|s| s.0 == code_bounds.0 || !other_code.contains(s)).collect();
+                                    follow = Some(follow::Follow::new(pe.is_64, (image_base, image_base + img_size as u64), own, target, numbers));
+                                }
+                                map = Some(m);
+                            }
+                            x86::api_trace::flush(&vcpu);
+                            let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
+                            continue;
                         }
                         // Themida: map the protector's DATA page faults on demand, so SecureEngine can run to the OEP
                         // instead of taking an access violation. Only data reads and writes (err bit 4 clear) to pages outside the original code are mapped on demand; instruction
@@ -1465,10 +2127,11 @@ the file is not packed, or an unsupported packer runs from that section".into())
                         // 0xFF (every target valid) so LdrpValidateUserCallTarget does not __fastfail(0xA) and loop.
                         if vec == 14 && err & 0x10 == 0
                             && !(cr2 >= code_bounds.0 && cr2 < code_bounds.1)
-                            && cr2 >= 0x1000 && cr2 < 0xFFFF_8000_0000_0000
+                            && cr2 >= 0x1000 && cr2 < if pe.is_64 { 0xFFFF_8000_0000_0000 } else { x86::layout::USER_SPACE_END }
                             && guest_mem.translate_gva(cr2 & !0xFFF).is_none()
                         {
-                            let cfg_bitmap = (0x7df0_0000_0000u64..0x7e00_0000_0000u64).contains(&cr2);
+                            let cfg_bitmap = (0x7df0_0000_0000u64..0x7e00_0000_0000u64).contains(&cr2)
+                                || gate32.as_ref().and_then(|g| g.cfg_bitmap).is_some_and(|(b, n)| cr2 >= b && cr2 < b + n);
                             guest_mem.ensure_virtual_memory(cr2 & !0xFFF, 4096, hypervisor::paging::PAGE_WRITABLE);
                             if cfg_bitmap {
                                 guest_mem.write_gva(cr2 & !0xFFF, &[0xFFu8; 4096]);
@@ -1492,7 +2155,7 @@ the file is not packed, or an unsupported packer runs from that section".into())
                                 if krsp >= 0x100000 { guest_mem.read_gva(krsp, &mut e); } else { guest_mem.read_phys(krsp, &mut e); }
                                 err = u64::from_le_bytes(e);
                             }
-                            let mut at = guest_exception::Interrupted { rip: user_rip, rsp: interrupted_rsp, rflags: u64::from_le_bytes(fl) };
+                            let mut at = x64::exception::Interrupted { rip: user_rip, rsp: interrupted_rsp, rflags: u64::from_le_bytes(fl) };
                             if vec == 1 && wrong::is("trap-lost") {
                                 // a debugger swallows the single step
                                 let f = (at.rflags & !0x100).to_le_bytes();
@@ -1500,20 +2163,20 @@ the file is not packed, or an unsupported packer runs from that section".into())
                                 let _ = vcpu.set_registers(&[WHvX64RegisterRip], &[WHV_REGISTER_VALUE { Reg64: rip + 2 }]);
                                 continue;
                             }
-                            if pe.is_64 && exception_count < 2000 {
-                                if let Some(mut ex) = guest_exception::from_cpu(vec, err, cr2, &mut at) {
-                                    if vec == 13 && ex.code == guest_exception::STATUS_ACCESS_VIOLATION && guest_exception::is_privileged(&b) {
+                            if exception_count < 2000 {
+                                if let Some(mut ex) = x64::exception::from_cpu(vec, err, cr2, &mut at) {
+                                    if vec == 13 && ex.code == x64::exception::STATUS_ACCESS_VIOLATION && x64::exception::is_privileged(&b) {
                                         ex.code = 0xC000_0096; // STATUS_PRIVILEGED_INSTRUCTION
                                         ex.params.clear();
                                     }
                                     println!("[Exception] #{} vector {} at {:#x} (RVA {:+#x}), address {:#x}, error {:#x}, bytes {:02x?} -> {:#x}",
                                         exception_count, vec, user_rip, user_rip.wrapping_sub(image_base) as i64, cr2, err, &b[..8], ex.code);
-                                    if guest_exception::deliver(&vcpu, &mut guest_mem, exception_dispatcher, &at, &ex) {
+                                    if deliver(&vcpu, &mut guest_mem, &at, &ex) {
                                         continue;
                                     }
                                 }
                             }
-                            println!("[-] TEMPLATE FAILED: {}", outcome.reason);
+                            println!("{}: {}", stop_message(ran_on), outcome.reason);
                             let mut st = [0u8; 0x80];
                             if guest_mem.read_gva(interrupted_rsp, &mut st) {
                                 println!("    stack at {:#x}: {}", interrupted_rsp, st.chunks_exact(8)
@@ -1839,6 +2502,9 @@ the file is not packed, or an unsupported packer runs from that section".into())
     if timed_out.load(Ordering::SeqCst) && outcome.oep.is_none() {
         outcome.reason = "time limit".into();
     }
+    if let Some(m) = map.as_mut() {
+        m.disarm(&mut guest_mem);
+    }
     if code_bounds.1 > code_bounds.0 {
         let mut t = vec![0u8; (code_bounds.1 - code_bounds.0) as usize];
         if guest_mem.read_gva(code_bounds.0, &mut t) {
@@ -1874,7 +2540,58 @@ the file is not packed, or an unsupported packer runs from that section".into())
 
     println!("=======================================================");
 
-    let dump_path = args.out.join(format!("{}_unpacked_0x{:x}.bin", args.target.file_stem().unwrap().to_string_lossy(), image_base));
+    let lines = api_trace.as_ref().map(|t| &t.lines).or(api_trace64.as_ref().map(|t| &t.lines));
+    if let Some(lines) = lines {
+        let p = args.out.join(format!("{}_calls.txt", args.target.file_stem().unwrap().to_string_lossy()));
+        fs::write(&p, lines.join("\n"))?;
+        println!("[+] {} calls and returns of the original program logged to {:?}", lines.len(), p);
+    }
+    let mut compared = None;
+    if let Some(w) = &watch {
+        let p = args.out.join(format!("{}_watch.txt", args.target.file_stem().unwrap().to_string_lossy()));
+        let names64 = api_trace64.as_ref().map(|t| &t.names);
+        let names32 = api_trace.as_ref().map(|t| &t.names);
+        let is_function = |a: u64| names64.is_some_and(|n| n.contains_key(&a)) || names32.is_some_and(|n| n.contains_key(&(a as u32)));
+        fs::write(&p, w.lines(&is_function).join("\n") + "\n")?;
+        compared = Some(w.compared(&is_function));
+        println!("[+] --watch: {} accesses in {} lines written to {:?}", w.accesses, w.runs.len(), p);
+    }
+    if let Some(f) = &follow {
+        let p = args.out.join(format!("{}_follow.txt", args.target.file_stem().unwrap().to_string_lossy()));
+        fs::write(&p, f.lines().join("\n") + "\n")?;
+        println!("[+] --follow: {} instructions followed, {} results written to {:?}", f.summary().0, f.summary().1, p);
+    }
+    let net = network::take_log();
+    if !net.is_empty() {
+        let p = args.out.join(format!("{}_network.txt", args.target.file_stem().unwrap().to_string_lossy()));
+        fs::write(&p, net.join("\n") + "\n")?;
+        println!("[+] {} network events logged to {:?}", net.len(), p);
+    }
+    if let Some(lines) = lines {
+        let stem = args.target.file_stem().unwrap().to_string_lossy().to_string();
+        let covered = map.as_ref().map(|m| {
+            let name = |a: u64| api_trace.as_ref().and_then(|t| t.name_at(a)).or(api_trace64.as_ref().and_then(|t| t.name_at(a)));
+            m.report(&name, &needs::failed_calls(lines), &needs::asking_calls(lines))
+        });
+        if let Some(r) = &covered {
+            let p = args.out.join(format!("{}_coverage.txt", stem));
+            fs::write(&p, r.lines.join("\n") + "\n")?;
+            println!("[+] --coverage: {} of {} functions and {} of {} blocks ran, {} open branches, written to {:?}",
+                r.functions.0, r.functions.1, r.blocks.0, r.blocks.1, r.open.len(), p);
+        }
+        let reason = if timed_out.load(Ordering::SeqCst) { "time limit (--timeout)" } else if outcome.reason.starts_with("first original") { "the entry point has returned" } else { &outcome.reason };
+        let text = needs::report(&needs::Run { args: &args, calls: lines, net: &net, reason, wide: pe.is_64, dll: target_type == TargetType::Dll,
+            image: (image_base, image_base + img_size as u64), coverage: covered.as_ref(), printed: x86::syscall::printed(), unused: x86::api_trace::unused_answers(), compared });
+        let p = args.out.join(format!("{}_needs.txt", stem));
+        fs::write(&p, text)?;
+        println!("[+] What the program needs next -> {:?}", p);
+    }
+    for (i, body) in network::take_downloads().iter().enumerate() {
+        let p = args.out.join(format!("{}_download_{}.bin", args.target.file_stem().unwrap().to_string_lossy(), i + 1));
+        sealed::write(&p, body)?;
+        println!("[+] Answer of a real server ({} bytes) -> {:?}", body.len(), p);
+    }
+    let dump_path = args.out.join(format!("{}_{}_0x{:x}.bin", args.target.file_stem().unwrap().to_string_lossy(), if ran_on { "ran" } else { "unpacked" }, image_base));
     let img_size = pe.header.optional_header.map(|h| h.windows_fields.size_of_image as usize).unwrap_or(0x1000000);
     dumper::PeDumper::dump_image(&guest_mem, image_base, img_size, &dump_path)?;
     runner::write_result(&args.out, &args.target.file_stem().unwrap_or_default().to_string_lossy(), addon.name(), &outcome);

@@ -1,7 +1,7 @@
 // Themida 3.1.8.0, 3.2.2.22 and 3.2.4.52 template (one template for all three, they behave the same).
 //
-// Tested with:   one small x64 hello world per version, packed, all options on, default virtualisation
-//                settings. Compared with the original, unprotected program. No other Themida version was tested.
+// Tested with:   one small x64 hello world per version, packed, all options on, no function
+//                virtualized. Compared with the original, unprotected program. No other Themida version was tested.
 // Result:        .text in the dump is identical to the original except for 18 bytes at the original entry point.
 //                That function is virtualised and now starts with a jump into .themida.
 // Stops at:      the first TLS callback of the program, because TLS callbacks run before the entry point. All
@@ -110,7 +110,7 @@ fn add_imported_dlls(ctx: &mut GuestSetupContext) -> Result<(), Box<dyn Error>> 
     let pe = goblin::pe::PE::parse(ctx.target_bytes)?;
     let mut dlls: Vec<&str> = pe.imports.iter().map(|i| i.dll).collect();
     dlls.extend(pe.libraries.iter().copied());
-    crate::guest_modules::ensure_imports(ctx.guest_mem, ctx.teb_address, &dlls);
+    crate::x64::modules::ensure_imports(ctx.guest_mem, ctx.teb_address, &dlls);
     Ok(())
 }
 
@@ -120,7 +120,7 @@ fn map_clean_system_dlls(ctx: &mut GuestSetupContext) {
         &[("ntdll.dll", 0x2_0000_0000), ("kernel32.dll", 0x2_1000_0000), ("KernelBase.dll", 0x2_2000_0000),
           ("vcruntime140.dll", 0x2_4000_0000), ("ucrtbase.dll", 0x2_5000_0000)];
     for (name, base) in views {
-        if let Err(e) = map_pe_image(ctx.guest_mem, &format!("C:\\Windows\\System32\\{}", name), *base) {
+        if let Err(e) = map_pe_image(ctx.guest_mem, &crate::system::system32(name), *base) {
             eprintln!("[-] Clean view of {} not mapped: {}", name, e);
         }
     }
@@ -149,7 +149,7 @@ fn describe_target_in_peb(ctx: &mut GuestSetupContext) {
     let params = read(ctx.guest_mem, ctx.peb_address + 0x20);
     if params != 0 {
         write_unicode_string(ctx.guest_mem, params + 0x60, 0x5001_0000, &path); // ImagePathName
-        write_unicode_string(ctx.guest_mem, params + 0x70, 0x5001_0400, &format!("\"{}\"", path)); // CommandLine
+        write_unicode_string(ctx.guest_mem, params + 0x70, 0x5001_0400, &crate::x86::loader::command_line(&path)); // CommandLine
     }
     let ldr = read(ctx.guest_mem, ctx.peb_address + 0x18);
     let first = if ldr != 0 { read(ctx.guest_mem, ldr + 0x10) } else { 0 };
@@ -169,7 +169,7 @@ fn register_exception_handlers(ctx: &mut GuestSetupContext) -> Result<(), Box<dy
     let q = |mem: &GuestMemoryManager, a: u64| { let mut b = [0u8; 8]; if mem.read_gva(a, &mut b) { u64::from_le_bytes(b) } else { 0 } };
     let first = q(ctx.guest_mem, q(ctx.guest_mem, ctx.peb_address + 0x18) + 0x10);
     let old = if ctx.target_type == TargetType::Exe { q(ctx.guest_mem, first + 0x30) } else { 0 };
-    if !crate::guest_modules::register_unwind_data(ctx.guest_mem, ctx.image_base, ctx.image_size as u32,
+    if !crate::x64::modules::register_unwind_data(ctx.guest_mem, ctx.image_base, ctx.image_size as u32,
         ctx.image_base + dir.virtual_address as u64, dir.size, old) {
         eprintln!("[-] ntdll's function table was not recognised: the file's exception handlers will not be found");
     }
@@ -184,11 +184,12 @@ fn bind_imports(ctx: &mut GuestSetupContext) -> Result<usize, Box<dyn Error>> {
 
 /// Everything above, in the order the Windows loader would have done it.
 fn standard_setup(ctx: &mut GuestSetupContext) -> Result<(), Box<dyn Error>> {
+    if !ctx.pe_is_64() {
+        return crate::x86::loader::setup(ctx);
+    }
     map_clean_system_dlls(ctx);
     map_own_file(ctx);
-    if ctx.pe_is_64() {
-        register_exception_handlers(ctx)?;
-    }
+    register_exception_handlers(ctx)?;
     describe_target_in_peb(ctx);
     add_imported_dlls(ctx)?;
     bind_imports(ctx)?;

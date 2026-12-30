@@ -6,6 +6,9 @@ pub const PAGE_PRESENT: u64 = 1 << 0;
 pub const PAGE_WRITABLE: u64 = 1 << 1;
 pub const PAGE_USER: u64 = 1 << 2;
 
+/// Guest addresses below this hold the emulator's own tables. Nothing of the program may be mapped there.
+pub const SYSTEM_AREA_END: u64 = 0x4_0000;
+
 pub struct GuestMemoryManager {
     host_base: *mut u8,
     size: usize,
@@ -32,12 +35,12 @@ impl GuestMemoryManager {
         let mut mgr = Self {
             host_base,
             size,
-            next_alloc_gpa: 0x40000,
+            next_alloc_gpa: SYSTEM_AREA_END,
             pml4_gpa,
         };
 
         mgr.write_phys(pml4_gpa, &[0u8; 4096]);
-        mgr.identity_map_low_2mb();
+        mgr.identity_map_system_area();
 
         Ok(mgr)
     }
@@ -84,18 +87,25 @@ impl GuestMemoryManager {
         self.write_phys(gpa, &val.to_ne_bytes());
     }
 
-    fn identity_map_low_2mb(&mut self) {
+    /// Map the emulator's own tables and stubs (page tables, GDT, IDT, ring 0 stack) at their physical address, for
+    /// ring 0 only. Page 0 stays unmapped, so that a null pointer faults as on Windows. The rest of the low addresses
+    /// is free: 32-bit programs have their stack and heaps there.
+    fn identity_map_system_area(&mut self) {
         let pdpt_gpa = 0x2000;
         let pd_gpa = 0x3000;
+        let pt_gpa = 0x4000;
 
-        self.write_phys(pdpt_gpa, &[0u8; 4096]);
-        self.write_phys(pd_gpa, &[0u8; 4096]);
+        for table in [pdpt_gpa, pd_gpa, pt_gpa] {
+            self.write_phys(table, &[0u8; 4096]);
+        }
 
         self.write_phys_u64(self.pml4_gpa, pdpt_gpa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
         self.write_phys_u64(pdpt_gpa, pd_gpa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
+        self.write_phys_u64(pd_gpa, pt_gpa | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER);
 
-        let page_huge_2mb = 1 << 7;
-        self.write_phys_u64(pd_gpa, 0x0 | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | page_huge_2mb);
+        for page in 1..SYSTEM_AREA_END / 4096 {
+            self.write_phys_u64(pt_gpa + page * 8, page * 4096 | PAGE_PRESENT | PAGE_WRITABLE);
+        }
     }
 
     pub fn map_page(&mut self, gva: u64, gpa: u64, flags: u64) {
@@ -208,6 +218,48 @@ impl GuestMemoryManager {
             gva += 0x1000;
         }
         done
+    }
+
+    /// Set or clear the no-execute bit of all 2 MB blocks that the range touches, without changing the bits of their
+    /// pages. The CPU can still have the old translation.
+    pub fn set_no_execute_blocks(&mut self, gva_start: u64, size: u64, on: bool) {
+        const NX: u64 = 1 << 63;
+        let table = |e: u64| e & 0x000F_FFFF_FFFF_F000;
+        for block in gva_start >> 21..=(gva_start + size.max(1) - 1) >> 21 {
+            let gva = block << 21;
+            let pml4_entry = self.read_phys_u64(self.pml4_gpa + ((gva >> 39) & 0x1FF) * 8);
+            if pml4_entry & PAGE_PRESENT == 0 { continue; }
+            let pdpt_entry = self.read_phys_u64(table(pml4_entry) + ((gva >> 30) & 0x1FF) * 8);
+            if pdpt_entry & PAGE_PRESENT == 0 || pdpt_entry & (1 << 7) != 0 { continue; }
+            let at = table(pdpt_entry) + ((gva >> 21) & 0x1FF) * 8;
+            let e = self.read_phys_u64(at);
+            if e & PAGE_PRESENT != 0 {
+                self.write_phys_u64(at, if on { e | NX } else { e & !NX });
+            }
+        }
+    }
+
+    /// Physical address of the page table entry of a mapped 4 KB page.
+    pub fn entry_address(&self, gva: u64) -> Option<u64> {
+        let mut t = self.pml4_gpa;
+        for shift in [39, 30, 21] {
+            let e = self.read_phys_u64(t + ((gva >> shift) & 0x1FF) * 8);
+            if e & PAGE_PRESENT == 0 || (shift != 39 && e & (1 << 7) != 0) {
+                return None;
+            }
+            t = e & 0x000F_FFFF_FFFF_F000;
+        }
+        let at = t + ((gva >> 12) & 0x1FF) * 8;
+        (self.read_phys_u64(at) & PAGE_PRESENT != 0).then_some(at)
+    }
+
+    pub fn entry(&self, at: u64) -> u64 {
+        self.read_phys_u64(at)
+    }
+
+    /// The CPU can still have the old translation.
+    pub fn set_entry(&mut self, at: u64, value: u64) {
+        self.write_phys_u64(at, value);
     }
 
     pub fn translate_gva(&self, gva: u64) -> Option<u64> {

@@ -6,7 +6,7 @@
 //!
 //! Not recorded, because they depend on the state of the heap and not on the protector: NtAllocateVirtualMemory,
 //! NtFreeVirtualMemory, NtQueryVirtualMemory. Equal neighbours are folded into one token.
-//! System call numbers are those of Windows 11 24H2 (build 26100), like in `handlers/syscall.rs`.
+//! System call numbers are those of Windows 11 24H2 (build 26100), like in `x64/syscall.rs`.
 
 use crate::template::SyscallContext;
 use crate::hypervisor::GuestMemoryManager;
@@ -75,11 +75,18 @@ pub fn token(c: &SyscallContext, mem: &GuestMemoryManager, own_name: &str) -> Op
     })
 }
 
-/// Names of all system calls of this Windows, read from its own ntdll (index = number).
+/// Names of all system calls of this Windows, read from its own ntdll and win32u, the one for windows (index = number).
 pub fn syscall_names() -> std::collections::HashMap<u32, String> {
     let mut m = std::collections::HashMap::new();
-    let Ok(b) = std::fs::read("C:\\Windows\\System32\\ntdll.dll") else { return m };
-    let Ok(pe) = goblin::pe::PE::parse(&b) else { return m };
+    for dll in ["ntdll.dll", "win32u.dll"] {
+        names_in(dll, &mut m);
+    }
+    m
+}
+
+fn names_in(dll: &str, m: &mut std::collections::HashMap<u32, String>) {
+    let Ok(b) = std::fs::read(crate::system::system32(dll)) else { return };
+    let Ok(pe) = goblin::pe::PE::parse(&b) else { return };
     for e in &pe.exports {
         if let (Some(n), Some(o)) = (e.name, e.offset) {
             if n.starts_with("Nt") && b.get(o..o + 4) == Some(&[0x4C, 0x8B, 0xD1, 0xB8]) {
@@ -87,7 +94,22 @@ pub fn syscall_names() -> std::collections::HashMap<u32, String> {
             }
         }
     }
-    m
+}
+
+/// Number of a system call on this Windows. Most numbers never change, but those after about 0xC0 do.
+pub fn number_of(name: &str) -> Option<u32> {
+    static NUMBERS: std::sync::OnceLock<std::collections::HashMap<String, u32>> = std::sync::OnceLock::new();
+    NUMBERS.get_or_init(|| syscall_names().into_iter().map(|(n, s)| (s, n)).collect()).get(name).copied()
+}
+
+/// True for the system calls that open something by its name and that no handler answers: keys, mutexes, events. Nothing
+/// of that kind exists in the guest, so a program that asks must hear "not found".
+pub fn opens_by_name(ssn: u32) -> bool {
+    const NAMES: &[&str] = &["NtOpenKey", "NtOpenKeyEx", "NtOpenKeyTransacted", "NtOpenKeyTransactedEx", "NtOpenMutant", "NtOpenEvent",
+        "NtOpenEventPair", "NtOpenSemaphore", "NtOpenTimer", "NtOpenJobObject", "NtOpenIoCompletion", "NtOpenKeyedEvent",
+        "NtOpenSymbolicLinkObject", "NtOpenDirectoryObject"];
+    static NUMBERS: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    NUMBERS.get_or_init(|| syscall_names().into_iter().filter(|(_, n)| NAMES.contains(&n.as_str())).map(|(s, _)| s).collect()).contains(&ssn)
 }
 
 /// Add a token, folding equal neighbours.

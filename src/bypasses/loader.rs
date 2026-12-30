@@ -9,7 +9,7 @@ use crate::hypervisor::paging::PAGE_WRITABLE;
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
 pub const SYNTHETIC_TRAMPOLINE_BASE: u64 = 0x0000_7FFF_FFFF_2000;
-pub const SYNTHETIC_TRAMPOLINE_BASE_32: u64 = 0x7000_0000;
+pub const SYNTHETIC_TRAMPOLINE_BASE_32: u64 = 0x2FF0_0000;
 
 /// Safe system DLL whitelist: ensures ZERO arbitrary sample code is ever executed or loaded on the host,
 /// while dynamically providing full API resolution for standard Windows runtime dependencies.
@@ -23,7 +23,7 @@ pub fn is_safe_system_dll(name: &str) -> bool {
         "msvcrt.dll", "comctl32.dll", "comdlg32.dll", "imm32.dll", "winmm.dll",
         "crypt32.dll", "bcrypt.dll", "wldap32.dll", "dnsapi.dll", "iphlpapi.dll",
         "netapi32.dll", "secur32.dll", "psapi.dll", "userenv.dll", "dwmapi.dll",
-        "uxtheme.dll",
+        "uxtheme.dll", "winhttp.dll", "wininet.dll", "wintrust.dll",
     ];
     SAFE_SYSTEM_DLLS.contains(&lower.as_str())
         || lower.starts_with("api-ms-win-")
@@ -32,7 +32,7 @@ pub fn is_safe_system_dll(name: &str) -> bool {
 
 /// SizeOfImage of a DLL in System32, the size Windows reports for a mapped view of it.
 pub fn system_image_size(dll: &str) -> usize {
-    fs::read(format!("C:\\Windows\\System32\\{}", dll)).ok()
+    fs::read(crate::system::system32(dll)).ok()
         .and_then(|b| Some(PE::parse(&b).ok()?.header.optional_header?.windows_fields.size_of_image as usize))
         .unwrap_or(0x20_0000)
 }
@@ -158,7 +158,7 @@ fn resolve_symbol_32(
     let mod_base = if let Some(&base) = mod_map.get(&effective_dll) {
         base
     } else {
-        let syswow_path = format!("C:\\Windows\\SysWOW64\\{}", effective_dll);
+        let syswow_path = crate::system::syswow64(&effective_dll);
         if !Path::new(&syswow_path).exists() {
             return None;
         }
@@ -178,7 +178,7 @@ fn resolve_symbol_32(
 
     // Ensure raw disk PE bytes are cached for export analysis
     if !dll_bytes_cache.contains_key(&effective_dll) {
-        let syswow_path = format!("C:\\Windows\\SysWOW64\\{}", effective_dll);
+        let syswow_path = crate::system::syswow64(&effective_dll);
         if let Ok(bytes) = fs::read(&syswow_path) {
             dll_bytes_cache.insert(effective_dll.clone(), bytes);
         } else {
@@ -432,7 +432,7 @@ pub fn bind_pe_imports(
 
             let mut h_mod: *mut std::ffi::c_void = std::ptr::null_mut();
             if is_safe_system_dll(&dll_clean) {
-                h_mod = crate::guest_modules::host_module(&dll_clean) as *mut _; // System32 only
+                h_mod = crate::x64::modules::host_module(&dll_clean) as *mut _; // System32 only
             }
 
             let mut slot_idx = 0u64;
