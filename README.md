@@ -25,23 +25,6 @@
 >
 > VMProtect and Themida work today. **Any other commercial packer or virtualizer is welcome too**, for example Enigma.
 
-## What's new
-
-Big update, mostly for drivers and DLL files:
-
-* **DLL exports.** `--call-export` calls an export of a 64-bit DLL after `DllMain`. That is where the real work usually is.
-* **`--follow` works on 64-bit drivers.** You see which IOCTL codes the dispatch checks and what it does with your buffer. Add
-  `--follow-return` if the handler looks at who is calling.
-* **You control the made-up device requests.** `--events-image` picks the process, `--ioctl-caller` picks who sends the request and
-  `--ioctl-input` fills the buffer. `--events` now sends read and write requests too.
-* **`--patch` works on drivers**, packed or not.
-* **The driver call log shows file paths**, also scrambled ones, with the raw bytes next to them.
-* **32-bit EXE files start again.** Windows sometimes put the helper process right where your file has to go, and the run
-  died with `no helper process left`. Fixed.
-
-The new driver and DLL parts were tested with small test files, not with VMProtect or Themida ones. What was run and what was not is in
-[Tests and limits](wiki/Tests-and-limits.md). If something breaks on your file, post it in the thread.
-
 ## What it does
 
 Malware authors pack their files so that scanners and analysts only see the protector. This tool runs the protector
